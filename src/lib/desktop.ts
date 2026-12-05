@@ -44,8 +44,9 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
   const response = await fetch(`${service.base_url}/api/v1${path}`, { ...init, headers, cache: 'no-store' })
   if (!response.ok) {
-    const payload = await response.json().catch(() => null) as { detail?: string } | null
-    throw new Error(payload?.detail ?? `Layanan lokal merespons ${response.status}.`)
+    const payload = await response.json().catch(() => null) as { detail?: string | { msg?: string }[] } | null
+    const detail = payload?.detail
+    throw new Error(typeof detail === 'string' ? detail : Array.isArray(detail) ? detail.map(item => item.msg ?? 'Nilai tidak valid').join(' · ') : `Layanan lokal merespons ${response.status}.`)
   }
   return response.json() as Promise<T>
 }

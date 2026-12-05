@@ -308,6 +308,31 @@ class ExportRequest(BaseModel):
     reporting_period: date
 
 
+class LoanInput(BaseModel):
+    submission_id: uuid.UUID
+    lender_name: str | None = Field(default=None, max_length=300)
+    borrower_name: str | None = Field(default=None, max_length=300)
+    borrower_identity_no: str | None = Field(default=None, max_length=16)
+    loan_id: str | None = Field(default=None, max_length=200)
+    contract_no: str | None = Field(default=None, max_length=200)
+    credit_grade: str | None = Field(default=None, max_length=100)
+    days_past_due: int | None = Field(default=None, ge=0)
+    outstanding_amount: Decimal | None = Field(default=None, max_digits=24, decimal_places=2, allow_inf_nan=False)
+    quality_code: int | None = Field(default=None, ge=1, le=5)
+
+    @field_validator('lender_name', 'borrower_name', 'borrower_identity_no', 'loan_id', 'contract_no', 'credit_grade')
+    @classmethod
+    def strip_text(cls, value):
+        return value.strip() or None if value is not None else None
+
+    @field_validator('borrower_identity_no')
+    @classmethod
+    def valid_identity(cls, value):
+        if value and not borrower_identity_hash(value, None)[0]:
+            raise ValueError('NIK tidak valid.')
+        return value or None
+
+
 class CommitFile(CandidateMetadata):
     expected_sha256: str = Field(min_length=64, max_length=64)
 
@@ -330,7 +355,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="Nominatif Analyst local service", docs_url=None, redoc_url=None, lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["tauri://localhost", "http://tauri.localhost", "http://127.0.0.1:1420"],
-                   allow_methods=["GET", "POST", "DELETE"], allow_headers=["Content-Type", "X-Session-Token"])
+                   allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["Content-Type", "X-Session-Token"])
 
 
 @app.middleware("http")
@@ -401,11 +426,92 @@ def list_loans(reporting_period: date, search: str = "", limit: int = 50, offset
     with DB_LOCK, database_connection() as db:
         total = db.execute(f"SELECT count(*) FROM loans WHERE {where}", params).fetchone()[0]
         rows = db.execute(f"""SELECT platform_name, lender_name, borrower_name, borrower_ref, loan_id,
-            outstanding_amount, quality_code, days_past_due, source_file, source_row_no FROM loans WHERE {where}
+            outstanding_amount, quality_code, days_past_due, source_file, source_row_no, submission_id, contract_no, credit_grade FROM loans WHERE {where}
             ORDER BY platform_name, submission_id, source_row_no LIMIT ? OFFSET ?""", [*params, limit, offset]).fetchall()
     return {"total": total, "items": [{"platform_name": r[0], "lender_name": r[1], "borrower_name": r[2],
-        "borrower_ref": r[3], "loan_id": r[4], "outstanding_amount": float(r[5]) if r[5] is not None else None,
-        "quality_code": r[6], "days_past_due": r[7], "source_file": r[8], "source_row_no": r[9]} for r in rows]}
+        "borrower_ref": r[3], "loan_id": r[4], "outstanding_amount": str(r[5]) if r[5] is not None else None,
+        "quality_code": r[6], "days_past_due": r[7], "source_file": r[8], "source_row_no": r[9],
+        "submission_id": str(r[10]), "contract_no": r[11], "credit_grade": r[12]} for r in rows]}
+
+
+@app.post("/api/v1/loans")
+def create_loan(payload: LoanInput):
+    if not (payload.loan_id or payload.contract_no):
+        raise HTTPException(422, "ID pinjaman atau nomor kontrak wajib diisi.")
+    sid = str(payload.submission_id)
+    with DB_LOCK, database_connection() as db:
+        submission = db.execute("SELECT platform_name, reporting_period FROM submissions WHERE submission_id=?", [sid]).fetchone()
+        if not submission:
+            raise HTTPException(404, "Submission tidak ditemukan.")
+        key, ref = borrower_identity_hash(payload.borrower_identity_no, None)
+        db.execute("BEGIN TRANSACTION")
+        try:
+            row_no = db.execute("SELECT coalesce(max(source_row_no),0)+1 FROM loans WHERE submission_id=?", [sid]).fetchone()[0]
+            db.execute("INSERT INTO loans VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [sid, row_no, submission[0], payload.lender_name, key, ref, payload.borrower_name, payload.loan_id,
+                 payload.contract_no, payload.credit_grade, payload.days_past_due, payload.outstanding_amount,
+                 payload.quality_code, "Entri manual", submission[1]])
+            db.execute("UPDATE submissions SET source_rows=source_rows+1, accepted_rows=accepted_rows+1 WHERE submission_id=?", [sid])
+            db.execute("DELETE FROM analysis_runs WHERE reporting_period=?", [submission[1]])
+            db.execute("INSERT INTO audit_events VALUES (?, 'loan_created', ?, current_timestamp)",
+                       [str(uuid.uuid4()), json.dumps({"submission_id": sid, "row": row_no})])
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+    run_analysis(submission[1])
+    return {"submission_id": sid, "source_row_no": row_no}
+
+
+@app.put("/api/v1/loans/{submission_id}/{row_no}")
+def update_loan(submission_id: uuid.UUID, row_no: int, payload: LoanInput):
+    if submission_id != payload.submission_id or not (payload.loan_id or payload.contract_no):
+        raise HTTPException(422, "Submission harus sesuai dan ID pinjaman atau nomor kontrak wajib diisi.")
+    sid = str(submission_id)
+    with DB_LOCK, database_connection() as db:
+        existing = db.execute("SELECT reporting_period FROM loans WHERE submission_id=? AND source_row_no=?", [sid, row_no]).fetchone()
+        if not existing:
+            raise HTTPException(404, "Pinjaman tidak ditemukan.")
+        db.execute("BEGIN TRANSACTION")
+        try:
+            db.execute("""UPDATE loans SET lender_name=?, borrower_name=?, loan_id=?, contract_no=?, credit_grade=?,
+                days_past_due=?, outstanding_amount=?, quality_code=? WHERE submission_id=? AND source_row_no=?""",
+                [payload.lender_name, payload.borrower_name, payload.loan_id, payload.contract_no, payload.credit_grade,
+                 payload.days_past_due, payload.outstanding_amount, payload.quality_code, sid, row_no])
+            if payload.borrower_identity_no:
+                key, ref = borrower_identity_hash(payload.borrower_identity_no, None)
+                db.execute("UPDATE loans SET borrower_match_key=?, borrower_ref=? WHERE submission_id=? AND source_row_no=?", [key, ref, sid, row_no])
+            db.execute("DELETE FROM analysis_runs WHERE reporting_period=?", [existing[0]])
+            db.execute("INSERT INTO audit_events VALUES (?, 'loan_updated', ?, current_timestamp)",
+                       [str(uuid.uuid4()), json.dumps({"submission_id": sid, "row": row_no})])
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+    run_analysis(existing[0])
+    return {"status": "updated"}
+
+
+@app.delete("/api/v1/loans/{submission_id}/{row_no}")
+def delete_loan(submission_id: uuid.UUID, row_no: int):
+    sid = str(submission_id)
+    with DB_LOCK, database_connection() as db:
+        existing = db.execute("SELECT reporting_period FROM loans WHERE submission_id=? AND source_row_no=?", [sid, row_no]).fetchone()
+        if not existing:
+            raise HTTPException(404, "Pinjaman tidak ditemukan.")
+        db.execute("BEGIN TRANSACTION")
+        try:
+            db.execute("DELETE FROM loans WHERE submission_id=? AND source_row_no=?", [sid, row_no])
+            db.execute("UPDATE submissions SET accepted_rows=greatest(accepted_rows-1, 0) WHERE submission_id=?", [sid])
+            db.execute("DELETE FROM analysis_runs WHERE reporting_period=?", [existing[0]])
+            db.execute("INSERT INTO audit_events VALUES (?, 'loan_deleted', ?, current_timestamp)",
+                       [str(uuid.uuid4()), json.dumps({"submission_id": sid, "row": row_no})])
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+    run_analysis(existing[0])
+    return {"status": "deleted"}
 
 
 @app.post("/api/v1/imports/discover")

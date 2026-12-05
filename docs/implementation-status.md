@@ -16,7 +16,7 @@ Audit: 5 December 2026. Scope: desktop PRD D1–D17 in `PRD.md` and the current 
 | D8.1–D8.2 TWP90 and NPF | Partial | Monthly dashboard shows platform figures, missing DPD/KOL and excludes negative amounts. Formula boundary tests exist. Platform selection, complete coverage/negative detail, evidence, golden web reconciliation and approval remain. |
 | D8.3 lender composition | Partial | Platform-scoped lender groups and KOL distribution exist. More-than-50 grouping, full exports, evidence drilldown, coverage UI and golden reconciliation remain. |
 | D8.4 borrower and KOL differences | Partial | OR flags, within/across KOL and server pagination exist on Dashboard. Platform filters, loan/source drilldown, complete coverage and baseline reconciliation remain. Boundary tests are not yet exhaustive. |
-| D9 web parity | Not complete | See surface inventory below. Desktop has loan browsing, submission history/deletion and dashboard XLSX export, but does not yet replicate loan CRUD, settings, scenario/finding workflows, comparisons or all exports. No owner-approved deferrals. |
+| D9 web parity | Not complete | See surface inventory below. Desktop has basic loan create/edit/delete, submission history/deletion and dashboard XLSX export, but complete loan fields and validation, settings, scenario/finding workflows, comparisons and all exports do not yet match the web. No owner-approved deferrals. |
 | D10 jobs | Not complete | Commit and analysis run synchronously; job state machine, progress, cancellation, retries, coalescing, stale results and interruption handling are missing. |
 | D11 accessibility and UX | Partial | Initial dashboard and import UI exist. Inactive navigation is disabled. Keyboard/screen-reader and display scaling validation, progress, retry and detailed states remain. |
 | D12 export, privacy and network | Not complete | Dashboard XLSX export, formula escaping, masked identity, export audit and a close warning are implemented; CSV, full parity, native close-flow and large export verification remain. Local/offline architecture requires security testing. |
@@ -34,7 +34,7 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 |---|---|
 | Dashboard, periods and selectors | Partial: per-month summary and three dashboard sections; full selectors, analysis controls, evidence and exports missing. |
 | NIK/credit-grade and quality comparisons | Partial: borrower KOL flags on Dashboard; separate web comparison, credit-grade behavior, detail and exports missing. |
-| Loan list, detail, create, edit, delete | Partial: list, search and pagination exist; create/edit/delete and full detail remain missing. |
+| Loan list, detail, create, edit, delete | Partial: list, search, pagination and basic create/edit/delete exist with analysis invalidation; full fields, detail and baseline reconciliation remain missing. |
 | Submission upload, status, preview, validation, issues, commit, delete | Partial: local discovery/review/commit only; session history and deletion exist; job status, versioning and detailed issues are missing. |
 | Operators and settings | Missing. |
 | Analysis runs, coverage, findings and scenario catalog | Partial: internal monthly summary records; web run APIs, history, findings and scenario catalog missing. |
@@ -71,4 +71,4 @@ On a MacBook Air M4, 16 GB RAM, macOS 27.2.1, a generated CSV of 100,000 identic
 
 ## Work after the audit
 
-The desktop adds a dashboard XLSX export, a close warning, a read-only searchable loan list and session submission history/deletion. The export includes all matching borrower pages and all loan rows for the selected month, masks borrower identity, escapes spreadsheet formulas, splits long borrower/lender/loan sheets, saves atomically and refuses to overwrite source files. Automated synthetic tests cover 206 borrower rows, source protection and submission deletion. Full feature parity, native installer and large-file end-to-end verification remain open.
+The desktop adds a dashboard XLSX export, a close warning, a searchable loan list with basic create/edit/delete and session submission history/deletion. The export includes all matching borrower pages and all loan rows for the selected month, masks borrower identity, escapes spreadsheet formulas, splits long borrower/lender/loan sheets, saves atomically and refuses to overwrite source files. Automated synthetic tests cover 206 borrower rows, source protection and submission deletion. Full feature parity, native installer and large-file end-to-end verification remain open.

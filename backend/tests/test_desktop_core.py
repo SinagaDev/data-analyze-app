@@ -219,6 +219,41 @@ class DesktopCoreTests(unittest.TestCase):
                 main.imports_sharepoint(main.SharePointRequest(url='https://tenant.sharepoint.com/link'))
         self.assertEqual(list(main.STAGING_DIR.iterdir()), [])
 
+    def test_loan_create_edit_delete_updates_summary_and_audit(self):
+        from uuid import UUID
+        path = self.create_csv('source.csv', [['Lender', '1234560101900001', '100', '1', '0']])
+        sid = self.commit(path)['items'][0]['submission_id']
+        payload = main.LoanInput(submission_id=sid, loan_id='manual', outstanding_amount='200', quality_code=3, days_past_due=91)
+        row_no = main.create_loan(payload)['source_row_no']
+        self.assertEqual(main.dashboard_summary(date(2026, 10, 1))['platforms'][0]['outstanding_amount'], 300)
+        updated = payload.model_copy(update={'outstanding_amount': main.Decimal('500'), 'quality_code': 2})
+        main.update_loan(UUID(sid), row_no, updated)
+        self.assertEqual(main.dashboard_summary(date(2026, 10, 1))['platforms'][0]['outstanding_amount'], 600)
+        main.delete_loan(UUID(sid), row_no)
+        self.assertEqual(main.dashboard_summary(date(2026, 10, 1))['platforms'][0]['outstanding_amount'], 100)
+        with main.database_connection() as db:
+            self.assertEqual(db.execute('SELECT accepted_rows FROM submissions WHERE submission_id=?', [sid]).fetchone()[0], 1)
+            events = {r[0] for r in db.execute('SELECT event_type FROM audit_events').fetchall()}
+        self.assertTrue({'loan_created', 'loan_updated', 'loan_deleted'} <= events)
+
+    def test_loan_changes_reject_invalid_input_and_preserve_existing_identity(self):
+        from uuid import UUID
+        from pydantic import ValidationError
+        path = self.create_csv('source.csv', [['Lender', '1234560101900001', '100', '1', '0']])
+        sid = self.commit(path)['items'][0]['submission_id']
+        with self.assertRaises(ValidationError):
+            main.LoanInput(submission_id=sid, loan_id='X', borrower_identity_no='123')
+        with self.assertRaises(ValidationError):
+            main.LoanInput(submission_id=sid, loan_id='X', days_past_due=-1)
+        with self.assertRaises(HTTPException):
+            main.create_loan(main.LoanInput(submission_id=sid, loan_id='  '))
+        with main.database_connection() as db:
+            before = db.execute('SELECT borrower_match_key FROM loans WHERE submission_id=?', [sid]).fetchone()[0]
+        main.update_loan(UUID(sid), 2, main.LoanInput(submission_id=sid, loan_id='edited'))
+        with main.database_connection() as db:
+            after = db.execute('SELECT borrower_match_key FROM loans WHERE submission_id=?', [sid]).fetchone()[0]
+        self.assertEqual(before, after)
+
 
 if __name__ == '__main__':
     unittest.main()
