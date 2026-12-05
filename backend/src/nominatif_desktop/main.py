@@ -303,6 +303,11 @@ class SharePointRequest(BaseModel):
     url: str = Field(min_length=1, max_length=8192)
 
 
+class ExportRequest(BaseModel):
+    path: str = Field(min_length=1)
+    reporting_period: date
+
+
 class CommitFile(CandidateMetadata):
     expected_sha256: str = Field(min_length=64, max_length=64)
 
@@ -325,7 +330,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="Nominatif Analyst local service", docs_url=None, redoc_url=None, lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["tauri://localhost", "http://tauri.localhost", "http://127.0.0.1:1420"],
-                   allow_methods=["GET", "POST"], allow_headers=["Content-Type", "X-Session-Token"])
+                   allow_methods=["GET", "POST", "DELETE"], allow_headers=["Content-Type", "X-Session-Token"])
 
 
 @app.middleware("http")
@@ -353,6 +358,54 @@ def session_status():
     usage += sum(p.stat().st_size for p in STAGING_DIR.glob("**/*") if p.is_file())
     return {"status": "ready", "storage": {"location": str(DATA_DIR), "used_bytes": usage,
             "free_bytes": shutil.disk_usage(DATA_DIR).free}}
+
+
+@app.get("/api/v1/submissions")
+def list_submissions():
+    with DB_LOCK, database_connection() as db:
+        rows = db.execute("""SELECT s.submission_id, s.platform_name, s.reporting_period, f.file_name,
+            s.accepted_rows, s.status, s.created_at FROM submissions s
+            JOIN source_files f ON f.file_id=s.file_id ORDER BY s.created_at DESC""").fetchall()
+    return {"items": [{"submission_id": str(row[0]), "platform_name": row[1], "reporting_period": row[2].isoformat(),
+                       "file_name": row[3], "accepted_rows": row[4], "status": row[5], "created_at": row[6].isoformat() + 'Z'} for row in rows]}
+
+
+@app.delete("/api/v1/submissions/{submission_id}")
+def delete_submission(submission_id: uuid.UUID):
+    with DB_LOCK, database_connection() as db:
+        row = db.execute("SELECT reporting_period FROM submissions WHERE submission_id=?", [str(submission_id)]).fetchone()
+        if not row:
+            raise HTTPException(404, "Submission tidak ditemukan.")
+        period = row[0]
+        db.execute("BEGIN TRANSACTION")
+        try:
+            db.execute("DELETE FROM loans WHERE submission_id=?", [str(submission_id)])
+            db.execute("DELETE FROM submissions WHERE submission_id=?", [str(submission_id)])
+            db.execute("DELETE FROM analysis_runs WHERE reporting_period=?", [period])
+            db.execute("INSERT INTO audit_events VALUES (?, 'submission_deleted', ?, current_timestamp)",
+                       [str(uuid.uuid4()), json.dumps({"submission_id": str(submission_id), "period": period.isoformat()})])
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+    run_analysis(period)
+    return {"status": "deleted"}
+
+
+@app.get("/api/v1/loans")
+def list_loans(reporting_period: date, search: str = "", limit: int = 50, offset: int = 0):
+    limit, offset = min(max(limit, 1), 200), max(offset, 0)
+    query = f"%{search.strip()[:100].lower()}%"
+    where = "reporting_period=? AND (lower(coalesce(borrower_name,'')) LIKE ? OR lower(coalesce(lender_name,'')) LIKE ? OR lower(coalesce(loan_id,'')) LIKE ? OR lower(platform_name) LIKE ?)"
+    params = [reporting_period, query, query, query, query]
+    with DB_LOCK, database_connection() as db:
+        total = db.execute(f"SELECT count(*) FROM loans WHERE {where}", params).fetchone()[0]
+        rows = db.execute(f"""SELECT platform_name, lender_name, borrower_name, borrower_ref, loan_id,
+            outstanding_amount, quality_code, days_past_due, source_file, source_row_no FROM loans WHERE {where}
+            ORDER BY platform_name, submission_id, source_row_no LIMIT ? OFFSET ?""", [*params, limit, offset]).fetchall()
+    return {"total": total, "items": [{"platform_name": r[0], "lender_name": r[1], "borrower_name": r[2],
+        "borrower_ref": r[3], "loan_id": r[4], "outstanding_amount": float(r[5]) if r[5] is not None else None,
+        "quality_code": r[6], "days_past_due": r[7], "source_file": r[8], "source_row_no": r[9]} for r in rows]}
 
 
 @app.post("/api/v1/imports/discover")
@@ -408,6 +461,8 @@ def imports_sharepoint(payload: SharePointRequest):
                         if size > MAX_FILE_BYTES:
                             raise ValueError("Ukuran file melebihi batas 500 MiB.")
                         output.write(chunk)
+            if item.size and size != item.size:
+                raise ValueError("Unduhan tidak lengkap; ukuran file tidak sesuai metadata SharePoint.")
             paths.append(str(target))
         if not paths:
             raise ValueError("Tidak ada file CSV atau XLSX pada folder publik ini.")
@@ -763,7 +818,7 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
         WHERE (b.positive_platforms>3 OR b.total_amount>100000000 OR b.has_bad_kol OR (b.per_platform_kol_count>0 AND k.code_count>1))"""
         filtered_query = base_query + filter_sql
         total = db.execute(f"SELECT count(*) FROM ({filtered_query}) q", params).fetchone()[0]
-        rows = db.execute(filtered_query + " ORDER BY b.total_amount DESC LIMIT ? OFFSET ?",
+        rows = db.execute(filtered_query + " ORDER BY b.total_amount DESC, b.match_key LIMIT ? OFFSET ?",
                           [*params, limit, offset]).fetchall()
         missing_identity_rows = db.execute("SELECT count(*) FROM loans WHERE reporting_period=? AND borrower_match_key IS NULL", [reporting_period]).fetchone()[0]
     items = []
@@ -854,6 +909,104 @@ def lender_kol_distribution(reporting_period: date):
     return {"status": "complete", "reporting_period": reporting_period.isoformat(), "items": items,
             "coverage": {"missing_lender_rows": coverage[0], "unassigned_outstanding": float(coverage[1]),
                          "missing_outstanding_rows": coverage[2]}}
+
+
+@app.post("/api/v1/exports/dashboard")
+def export_dashboard(payload: ExportRequest):
+    from openpyxl import Workbook
+
+    if payload.reporting_period.day != 1:
+        raise HTTPException(400, "Periode harus dimulai pada tanggal pertama bulan.")
+    destination = Path(payload.path).expanduser().resolve()
+    if destination.suffix.lower() != ".xlsx" or not destination.parent.is_dir():
+        raise HTTPException(400, "Pilih lokasi dan nama file XLSX yang valid.")
+    if destination.is_relative_to(DATA_DIR.resolve()):
+        raise HTTPException(400, "Simpan ekspor di luar direktori data sesi aplikasi.")
+
+    def safe(value):
+        if isinstance(value, str) and value.lstrip().startswith(('=', '+', '-', '@', '\t', '\r', '\n')):
+            return "'" + value
+        return value
+
+    def append(sheet, values):
+        sheet.append([safe(value) for value in values])
+
+    temporary = None
+    try:
+        with DB_LOCK, database_connection() as db:
+            sources = db.execute("SELECT source_path FROM source_files").fetchall()
+            if any(Path(row[0]).expanduser().resolve() == destination for row in sources):
+                raise HTTPException(400, "File sumber tidak boleh ditimpa oleh ekspor.")
+            workbook = Workbook(write_only=True)
+            scope = workbook.create_sheet("Cakupan")
+            append(scope, ["Periode", payload.reporting_period.isoformat()])
+            append(scope, ["Cakupan", "Semua platform yang diimpor dalam periode ini"])
+            append(scope, ["Definisi", "TWP90: DPD > 90 / outstanding valid; NPF: KOL 3–5 / outstanding KOL 1–5"])
+            append(scope, ["Identitas", "NIK ditampilkan dalam bentuk tersamarkan; hasil memerlukan pemeriksaan manusia"])
+            summary = workbook.create_sheet("Ringkasan")
+            summary_columns = ["platform_name", "loan_rows", "outstanding_amount", "twp90_amount", "twp90_percent", "npf_gross_amount", "npf_valid_outstanding", "npf_gross_percent", "missing_dpd_rows", "missing_kol_rows", "missing_amount_rows", "negative_amount_rows"]
+            append(summary, summary_columns)
+            for item in dashboard_summary(payload.reporting_period)["platforms"]:
+                append(summary, [item.get(key) for key in summary_columns])
+            lenders = workbook.create_sheet("Lender KOL")
+            lender_header = ["Platform", "Lender", "Kunci", "Outstanding lender", "Outstanding platform", "Porsi persen", "KOL", "Outstanding KOL", "Porsi KOL persen", "Pinjaman", "Borrower"]
+            append(lenders, lender_header)
+            lender_rows, lender_part = 0, 1
+            for lender in lender_kol_distribution(payload.reporting_period)["items"]:
+                for quality in lender["quality_codes"]:
+                    if lender_rows and lender_rows % 1_048_575 == 0:
+                        lender_part += 1
+                        lenders = workbook.create_sheet(f"Lender KOL {lender_part}")
+                        append(lenders, lender_header)
+                    append(lenders, [lender["platform_name"], lender["lender_name"], lender["lender_key_type"], lender["outstanding_amount"], lender["platform_outstanding"], lender["lender_share_percent"], quality["code"], quality["outstanding_amount"], quality["outstanding_share_percent"], quality["loan_count"], lender["borrower_count"]])
+                    lender_rows += 1
+            borrower_sheet = workbook.create_sheet("Borrower")
+            borrower_header = ["Identitas tersamarkan", "Nama", "Outstanding", "Jumlah platform positif", ">3 platform", ">100 juta", "KOL 3–5", "KOL berbeda", "Dalam platform", "Lintas platform", "Platform dan KOL"]
+            append(borrower_sheet, borrower_header)
+            offset, borrower_rows, borrower_part = 0, 0, 1
+            while True:
+                result = borrower_exposures(payload.reporting_period, limit=200, offset=offset)
+                for item in result["items"]:
+                    if borrower_rows and borrower_rows % 1_048_575 == 0:
+                        borrower_part += 1
+                        borrower_sheet = workbook.create_sheet(f"Borrower {borrower_part}")
+                        append(borrower_sheet, borrower_header)
+                    flags = item["criteria_flags"]
+                    append(borrower_sheet, [item["borrower_ref"], item["borrower_name"], item["total_outstanding"], item["platform_count"], flags["platforms_gt3"], flags["outstanding_gt_100m"], flags["kol_3_5"], flags["quality_different"], item["within_platform_difference"], item["across_platform_difference"], '; '.join(f'{p["platform_name"]}: {",".join(map(str, p["quality_codes"]))}' for p in item["platforms"])])
+                    borrower_rows += 1
+                offset += len(result["items"])
+                if not result["items"] or offset >= result["total"]:
+                    break
+            evidence = workbook.create_sheet("Pinjaman")
+            headers = ["Platform", "Lender", "Borrower", "Identitas tersamarkan", "ID pinjaman", "Kontrak", "Credit grade", "DPD", "Outstanding", "KOL", "File sumber", "Baris sumber", "Periode"]
+            append(evidence, headers)
+            cursor = db.execute("""SELECT platform_name, lender_name, borrower_name, borrower_ref, loan_id, contract_no,
+                credit_grade, days_past_due, outstanding_amount, quality_code, source_file, source_row_no, reporting_period
+                FROM loans WHERE reporting_period=? ORDER BY platform_name, submission_id, source_row_no""", [payload.reporting_period])
+            evidence_rows, part = 0, 1
+            while batch := cursor.fetchmany(5000):
+                for row in batch:
+                    if evidence_rows and evidence_rows % 1_048_575 == 0:
+                        part += 1
+                        evidence = workbook.create_sheet(f"Pinjaman {part}")
+                        append(evidence, headers)
+                    append(evidence, row)
+                    evidence_rows += 1
+            with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".xlsx", delete=False) as temp:
+                temporary = Path(temp.name)
+            workbook.save(temporary)
+            os.replace(temporary, destination)
+            temporary = None
+            db.execute("INSERT INTO audit_events VALUES (?, 'export_completed', ?, current_timestamp)",
+                       [str(uuid.uuid4()), json.dumps({"period": payload.reporting_period.isoformat(), "loan_rows": evidence_rows, "borrower_rows": borrower_rows})])
+        return {"status": "complete", "loan_rows": evidence_rows, "borrower_rows": borrower_rows}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(500, "Ekspor gagal. Periksa izin dan ruang penyimpanan tujuan.") from exc
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def run() -> None:

@@ -7,8 +7,8 @@ Audit: 5 December 2026. Scope: desktop PRD D1–D17 in `PRD.md` and the current 
 | PRD | Status | Evidence and outstanding work |
 |---|---|---|
 | D1–D3 objective, stack and scope | Partial | Tauri, Svelte, Python sidecar and session DuckDB exist. The application has no login or scheduled Monitoring, as specified. Web parity remains incomplete. |
-| D4 lifecycle and protection | Partial | Instance lock, per-user storage, loopback, token, host/origin checks and child handshake exist. Startup recovery, close/export warning, job shutdown, orphan recovery, disk-space checks and native security/lifecycle tests remain. |
-| D5 workflow | Partial | File/folder discovery, review, commit and summary exist. Sheet/mapping controls, batch defaults, progress, job queue, selected-platform runs, evidence and export are missing. |
+| D4 lifecycle and protection | Partial | Instance lock, per-user storage, loopback, token, host/origin checks and child handshake exist. A close warning exists; startup recovery, full job shutdown, orphan recovery, disk-space checks and native security/lifecycle tests remain. |
+| D5 workflow | Partial | File/folder discovery, review, commit and summary exist. Dashboard XLSX export exists; sheet/mapping controls, batch defaults, progress, job queue, selected-platform runs and full evidence remain incomplete. |
 | D6.1 discovery and versions | Partial | Recursive local scanning, skip statuses, hints and content hashes exist. Stable source identity throughout review, comprehensive duplicate/version handling, explicit replacement and logical parts remain. |
 | D6.1a SharePoint | Partial | Public SharePoint folder/file links can stage supported files. Live Anyone link, offline handling, incomplete downloads, per-file errors, link forms and nested-folder parity need verification; private links are excluded. |
 | D6.2 parsing and validation | Partial | Basic CSV/XLSX, required headers, row review and atomic per-file commits exist. Sheet selection, full column mapping, configurable encoding/locale, issue accounting, write-off import, versions and detailed validation reports remain. |
@@ -16,10 +16,10 @@ Audit: 5 December 2026. Scope: desktop PRD D1–D17 in `PRD.md` and the current 
 | D8.1–D8.2 TWP90 and NPF | Partial | Monthly dashboard shows platform figures, missing DPD/KOL and excludes negative amounts. Formula boundary tests exist. Platform selection, complete coverage/negative detail, evidence, golden web reconciliation and approval remain. |
 | D8.3 lender composition | Partial | Platform-scoped lender groups and KOL distribution exist. More-than-50 grouping, full exports, evidence drilldown, coverage UI and golden reconciliation remain. |
 | D8.4 borrower and KOL differences | Partial | OR flags, within/across KOL and server pagination exist on Dashboard. Platform filters, loan/source drilldown, complete coverage and baseline reconciliation remain. Boundary tests are not yet exhaustive. |
-| D9 web parity | Not complete | See surface inventory below. Desktop does not yet replicate loan CRUD, submission history, settings, scenario/finding workflows, comparisons or exports. No owner-approved deferrals. |
+| D9 web parity | Not complete | See surface inventory below. Desktop has loan browsing, submission history/deletion and dashboard XLSX export, but does not yet replicate loan CRUD, settings, scenario/finding workflows, comparisons or all exports. No owner-approved deferrals. |
 | D10 jobs | Not complete | Commit and analysis run synchronously; job state machine, progress, cancellation, retries, coalescing, stale results and interruption handling are missing. |
 | D11 accessibility and UX | Partial | Initial dashboard and import UI exist. Inactive navigation is disabled. Keyboard/screen-reader and display scaling validation, progress, retry and detailed states remain. |
-| D12 export, privacy and network | Not complete | No CSV/XLSX export, close/export prompt, formula escaping or export audit. Local/offline architecture and identity masking are present but require security and privacy testing. |
+| D12 export, privacy and network | Not complete | Dashboard XLSX export, formula escaping, masked identity, export audit and a close warning are implemented; CSV, full parity, native close-flow and large export verification remain. Local/offline architecture requires security testing. |
 | D13 performance | Not complete | Local synthetic benchmark below is preliminary. No Windows, 1m-row, 500 MB, XLSX, memory, disk, export or clean-machine measurement. |
 | D14 acceptance | Not complete | See acceptance matrix below; no full AC has been signed off. |
 | D15 release | Partial | v0.1.3 prerelease has platform installers. Builds are unsigned and macOS is not notarized; clean-machine installs and release gate remain unverified. Source changes after that release are not in those installers. |
@@ -34,12 +34,12 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 |---|---|
 | Dashboard, periods and selectors | Partial: per-month summary and three dashboard sections; full selectors, analysis controls, evidence and exports missing. |
 | NIK/credit-grade and quality comparisons | Partial: borrower KOL flags on Dashboard; separate web comparison, credit-grade behavior, detail and exports missing. |
-| Loan list, detail, create, edit, delete | Missing. |
-| Submission upload, status, preview, validation, issues, commit, delete | Partial: local discovery/review/commit only; history, job status, delete/versioning and detailed issues missing. |
+| Loan list, detail, create, edit, delete | Partial: list, search and pagination exist; create/edit/delete and full detail remain missing. |
+| Submission upload, status, preview, validation, issues, commit, delete | Partial: local discovery/review/commit only; session history and deletion exist; job status, versioning and detailed issues are missing. |
 | Operators and settings | Missing. |
 | Analysis runs, coverage, findings and scenario catalog | Partial: internal monthly summary records; web run APIs, history, findings and scenario catalog missing. |
 | Resume and month comparisons | Missing. |
-| CSV/XLSX exports and evidence | Missing. |
+| CSV/XLSX exports and evidence | Partial: dashboard XLSX includes summary, lender, borrower and loan sheets; CSV and full web export/evidence parity remain missing. |
 | Monitoring, scheduled sources and login | Intentionally excluded by D3; manual public SharePoint import is partial. |
 
 ## Acceptance matrix
@@ -51,14 +51,14 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 | 03 | Partial: automated valid/corrupt CSV batch test confirms independent commits; complete counts and UI not verified. |
 | 04 | Not implemented: explicit logical-part replacement/versioning. |
 | 05 | Partial: synthetic test covers DPD 90/91, missing KOL and negative amounts; Zero denominator is tested; complete KOL 1–5 coverage remains. |
-| 06 | Partial: lender aggregation exists; unknown-lender/KOL and full export not verified; export missing. |
+| 06 | Partial: lender aggregation exists; unknown-lender/KOL and full export not verified; full web export parity remains missing. |
 | 07–09 | Partial: synthetic tests cover strict thresholds, within/across KOL and unmatched identity count; full identity/coverage golden cases remain. |
 | 10 | Partial: queries scope a month; platform selection, run scope and stale results missing. |
 | 11 | Not run: process termination during commit/analysis and restart. |
 | 12 | Not run: web versus desktop golden-data reconciliation. |
-| 13 | Not implemented: large exports. |
+| 13 | Partial: XLSX sheets split at Excel row limit; exceeding that limit has not been tested. |
 | 14 | Partial: local middleware exists; native/local-origin and arbitrary-path threat tests remain. |
-| 15 | Not implemented: exports and close warning; reopen cleanup not verified end to end. |
+| 15 | Partial: dashboard XLSX and close warning exist; native save/close/reopen and cleanup remain unverified. |
 | 16 | Partial: mocked public SharePoint discovery tests; live Anyone link and offline end-to-end tests not run. |
 
 ## Validation in this audit
@@ -68,3 +68,7 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 ## Preliminary performance measurement
 
 On a MacBook Air M4, 16 GB RAM, macOS 27.2.1, a generated CSV of 100,000 identical synthetic rows was imported into an isolated temporary session. Timing starts immediately before the commit call and excludes manual review, but includes commit-time file checks and analysis. The previous 500-row parameter batching took 77.15 seconds; the revised streaming CSV staging plus DuckDB bulk COPY took 0.95 seconds, with 100,000 stored rows asserted. Three subsequent dashboard queries together took 0.06 seconds. These are single local measurements with highly repetitive data, not a cross-platform SLA or proof of bounded peak memory/disk at 500 MB. Tests for realistic data, large XLSX, 1m rows, Windows and UI responsiveness remain required.
+
+## Work after the audit
+
+The desktop adds a dashboard XLSX export, a close warning, a read-only searchable loan list and session submission history/deletion. The export includes all matching borrower pages and all loan rows for the selected month, masks borrower identity, escapes spreadsheet formulas, splits long borrower/lender/loan sheets, saves atomically and refuses to overwrite source files. Automated synthetic tests cover 206 borrower rows, source protection and submission deletion. Full feature parity, native installer and large-file end-to-end verification remain open.

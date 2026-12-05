@@ -6,7 +6,8 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
+from fastapi import HTTPException
 from nominatif_desktop import main
 
 
@@ -145,6 +146,77 @@ class DesktopCoreTests(unittest.TestCase):
         with main.database_connection() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM loans').fetchone()[0], 0)
             self.assertEqual(db.execute('SELECT count(*) FROM submissions').fetchone()[0], 0)
+        self.assertEqual(list(main.STAGING_DIR.iterdir()), [])
+
+    def test_export_contains_all_borrowers_masks_identity_and_escapes_formulas(self):
+        from uuid import uuid4
+        path = self.create_csv('source.csv', [['=bad()', '1234560101900001', '100', '3', '91']])
+        self.assertEqual(self.commit(path)['committed'], 1)
+        with main.database_connection() as db:
+            rows = [(str(uuid4()), 1, 'A', None, None, 'Lender', f'key{i}', '••••1234', f'Borrower {i}',
+                     None, None, None, 0, 1, 3, 'fixture.csv', date(2026, 10, 1)) for i in range(205)]
+            db.executemany('INSERT INTO loans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', rows)
+        destination = self.root.parent / f'{uuid4()}.xlsx'
+        try:
+            result = main.export_dashboard(main.ExportRequest(path=str(destination), reporting_period='2026-10-01'))
+            self.assertEqual(result['loan_rows'], 206)
+            self.assertEqual(result['borrower_rows'], 206)
+            book = load_workbook(destination, read_only=True, data_only=False)
+            try:
+                loans = list(book['Pinjaman'].values)
+                self.assertEqual(len(loans), 207)
+                self.assertIn("'=bad()", [row[1] for row in loans[1:]])
+                self.assertTrue(all('1234560101900001' not in str(row) for row in loans))
+                borrowers = list(book['Borrower'].values)
+                self.assertEqual(len(borrowers), 207)
+                self.assertEqual(len({row[1] for row in borrowers[1:]}), 206)
+            finally:
+                book.close()
+        finally:
+            destination.unlink(missing_ok=True)
+        with self.assertRaises(HTTPException):
+            main.export_dashboard(main.ExportRequest(path=str(path.with_suffix('.xlsx')), reporting_period='2026-10-01'))
+
+    def test_submission_delete_updates_dashboard_without_deleting_source(self):
+        path = self.create_csv('source.csv', [['Lender', '1234560101900001', '100', '3', '91']])
+        result = self.commit(path)
+        submission_id = result['items'][0]['submission_id']
+        self.assertEqual(main.list_submissions()['items'][0]['submission_id'], submission_id)
+        self.assertEqual(main.list_loans(date(2026, 10, 1))['total'], 1)
+        from uuid import UUID
+        main.delete_submission(UUID(submission_id))
+        self.assertTrue(path.exists())
+        self.assertEqual(main.list_loans(date(2026, 10, 1))['total'], 0)
+        self.assertEqual(main.dashboard_summary(date(2026, 10, 1))['platforms'], [])
+        self.assertEqual(main.list_submissions()['items'], [])
+
+    def test_export_cannot_overwrite_source_xlsx(self):
+        from uuid import uuid4
+        path = self.root.parent / f'{uuid4()}.xlsx'
+        book = Workbook()
+        book.active.append(['Nama Pemberi Dana', 'Nomor Identitas Penerima Dana', 'Nominal Sisa Pendanaan Berjalan'])
+        book.active.append(['Lender', '1234560101900001', 100])
+        book.save(path)
+        original = path.read_bytes()
+        try:
+            self.assertEqual(self.commit(path)['committed'], 1)
+            with self.assertRaises(HTTPException):
+                main.export_dashboard(main.ExportRequest(path=str(path), reporting_period='2026-10-01'))
+            self.assertEqual(path.read_bytes(), original)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_sharepoint_incomplete_download_is_rejected_and_removed(self):
+        from unittest.mock import MagicMock
+        from nominatif_desktop.sharepoint_guest import RemoteFile
+        item = RemoteFile('1', 'data.csv', 100, '', 'data.csv', 'text/csv', download_url='https://files.1drv.com/data')
+        client = MagicMock()
+        client._enumerate_guest_sharepoint.return_value = iter([item])
+        response = client.client.stream.return_value.__enter__.return_value
+        response.iter_bytes.return_value = iter([b'partial'])
+        with patch('nominatif_desktop.sharepoint_guest.GuestClient', return_value=client):
+            with self.assertRaises(HTTPException):
+                main.imports_sharepoint(main.SharePointRequest(url='https://tenant.sharepoint.com/link'))
         self.assertEqual(list(main.STAGING_DIR.iterdir()), [])
 
 

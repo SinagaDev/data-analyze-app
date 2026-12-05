@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { api, selectImportSource, type Candidate } from './lib/desktop'
+  import { getCurrentWindow } from '@tauri-apps/api/window'
+  import { ask } from '@tauri-apps/plugin-dialog'
+  import { api, selectExportDestination, selectImportSource, type Candidate } from './lib/desktop'
 
   let serviceReady = false
   let serviceError = ''
@@ -8,6 +10,7 @@
   let reviewOpen = false
   let reviewRows: { path: string; file_name: string; valid: boolean; source_rows: number; accepted_rows: number; warnings: { row: number; field: string; reason: string }[]; errors: string[] }[] = []
   let busy = false
+  let hasSessionData = false
   let statusMessage = ''
   let selected = new Set<string>()
   let storage: { location: string; used_bytes: number; free_bytes: number } | null = null
@@ -24,15 +27,43 @@
   let borrowerCriterion = 'all'
   let borrowerOffset = 0
 
-  onMount(async () => {
+  async function exportDashboard() {
     try {
-      const state = await api<{ status: string; storage: typeof storage }>('/session/status')
-      serviceReady = state.status === 'ready'
-      storage = state.storage
-      await refreshDashboard()
+      const path = await selectExportDestination(dashboardMonth)
+      if (!path) return
+      busy = true
+      serviceError = ''
+      const result = await api<{ loan_rows: number; borrower_rows: number }>('/exports/dashboard', {
+        method: 'POST', body: JSON.stringify({ path, reporting_period: `${dashboardMonth}-01` }),
+      })
+      statusMessage = `Ekspor selesai: ${result.loan_rows.toLocaleString('id-ID')} pinjaman dan ${result.borrower_rows.toLocaleString('id-ID')} borrower.`
     } catch (error) {
-      serviceError = error instanceof Error ? error.message : 'Layanan analisis lokal belum siap.'
-    }
+      serviceError = error instanceof Error ? error.message : 'Ekspor gagal.'
+    } finally { busy = false }
+  }
+
+  onMount(() => {
+    let unlisten: (() => void) | undefined
+    const window = getCurrentWindow()
+    window.onCloseRequested(async event => {
+      if (!hasSessionData && !busy) return
+      event.preventDefault()
+      const message = busy
+        ? 'Proses masih berlangsung. Menutup aplikasi dapat membatalkan proses. Tetap tutup?'
+        : 'Data dan hasil sesi akan dibersihkan saat aplikasi dibuka kembali. Pastikan hasil sudah diekspor. Tutup aplikasi?'
+      if (await ask(message, { title: 'Tutup Nominatif Analyst', kind: 'warning' })) await window.destroy()
+    }).then(stop => { unlisten = stop }).catch(error => { serviceError = String(error) })
+    void (async () => {
+      try {
+        const state = await api<{ status: string; storage: typeof storage }>('/session/status')
+        serviceReady = state.status === 'ready'
+        storage = state.storage
+        await refreshDashboard()
+      } catch (error) {
+        serviceError = error instanceof Error ? error.message : 'Layanan analisis lokal belum siap.'
+      }
+    })()
+    return () => unlisten?.()
   })
 
   async function refreshDashboard() {
@@ -89,6 +120,48 @@
     } catch (error) {
       serviceError = error instanceof Error ? error.message : 'Halaman borrower gagal dimuat.'
     }
+  }
+
+  let view: 'dashboard' | 'loans' | 'submissions' = 'dashboard'
+  type Loan = { platform_name: string; lender_name: string | null; borrower_name: string | null; borrower_ref: string | null; loan_id: string | null; outstanding_amount: number | null; quality_code: number | null; days_past_due: number | null; source_file: string; source_row_no: number }
+  type Submission = { submission_id: string; platform_name: string; reporting_period: string; file_name: string; accepted_rows: number; created_at: string }
+  let loans: Loan[] = []
+  let loanTotal = 0
+  let loanOffset = 0
+  let loanSearch = ''
+  let submissions: Submission[] = []
+
+  async function loadLoans() {
+    try {
+      const params = new URLSearchParams({ reporting_period: `${dashboardMonth}-01`, search: loanSearch, limit: '50', offset: String(loanOffset) })
+      const result = await api<{items: Loan[]; total: number}>(`/loans?${params}`)
+      loans = result.items
+      loanTotal = result.total
+    } catch (error) { serviceError = error instanceof Error ? error.message : 'Data pinjaman gagal dimuat.' }
+  }
+
+  async function loadSubmissions() {
+    try { submissions = (await api<{items: Submission[]}>('/submissions')).items }
+    catch (error) { serviceError = error instanceof Error ? error.message : 'Submission gagal dimuat.' }
+  }
+
+  async function setView(next: typeof view) {
+    view = next
+    serviceError = ''
+    if (next === 'loans') { loanOffset = 0; await loadLoans() }
+    if (next === 'submissions') await loadSubmissions()
+    if (next === 'dashboard') await refreshDashboard()
+  }
+
+  async function deleteSubmission(item: Submission) {
+    if (!await ask(`Hapus data sesi dari ${item.file_name}? File sumber tidak diubah.`, { title: 'Hapus submission', kind: 'warning' })) return
+    busy = true
+    try {
+      await api(`/submissions/${item.submission_id}`, { method: 'DELETE' })
+      await loadSubmissions()
+      statusMessage = 'Submission dihapus dari sesi dan ringkasan diperbarui.'
+    } catch (error) { serviceError = error instanceof Error ? error.message : 'Penghapusan gagal.' }
+    finally { busy = false }
   }
 
   let sharepointUrl = ''
@@ -164,6 +237,7 @@
           path: item.path, expected_sha256: item.sha256, platform_name: item.platform_name?.trim(), reporting_period: `${item.reporting_period}-01`,
         })) }),
       })
+      if (result.committed) hasSessionData = true
       statusMessage = `${result.committed} file tersimpan · ${result.failed} gagal. ${result.items.filter(item => item.status === 'committed').map(item => `${item.file_name}: ${item.rows} baris`).join(' · ')}`
       const committedPaths = new Set(files.filter((_, index) => result.items[index]?.status === 'committed').map(item => item.path))
       candidates = candidates.filter(item => !committedPaths.has(item.path))
@@ -183,24 +257,25 @@
   <aside class="rail">
     <div class="brand-mark">NA</div>
     <div class="rail-label">WORKSPACE</div>
-    <button class="nav active">◫ <span>Dashboard</span></button>
-    <button class="nav" disabled title="Belum tersedia">▤ <span>Data pinjaman</span></button>
+    <button class:active={view === "dashboard"} class="nav" onclick={() => setView("dashboard")}>◫ <span>Dashboard</span></button>
+    <button class:active={view === "loans"} class="nav" onclick={() => setView("loans")}>▤ <span>Data pinjaman</span></button>
     <button class="nav" disabled title="Belum tersedia">⇄ <span>NIK & kualitas berbeda</span></button>
-    <button class="nav" disabled title="Belum tersedia">▧ <span>Submission</span></button>
+    <button class:active={view === "submissions"} class="nav" onclick={() => setView("submissions")}>▧ <span>Submission</span></button>
     <button class="nav" disabled title="Belum tersedia">⚙ <span>Pengaturan</span></button>
     <div class="rail-bottom"><span class:online={serviceReady}></span> {serviceReady ? 'Layanan lokal siap' : 'Menghubungkan'}</div>
   </aside>
 
   <main>
-    <header><div><div class="eyebrow">NOMINATIF ANALYST / DESKTOP</div><h1>Dashboard</h1></div><div class="period">Sesi analisis lokal <span>·</span> Data dibersihkan saat aplikasi dibuka kembali</div></header>
+    <header><div><div class="eyebrow">NOMINATIF ANALYST / DESKTOP</div><h1>{view === "dashboard" ? "Dashboard" : view === "loans" ? "Data pinjaman" : "Submission"}</h1></div><div class="period">Sesi analisis lokal <span>·</span> Data dibersihkan saat aplikasi dibuka kembali</div></header>
     {#if serviceError}<div class="alert">{serviceError}</div>{/if}
     {#if statusMessage}<div class="notice">{statusMessage}</div>{/if}
 
+    {#if view === "dashboard"}
     <section class="intro"><div><div class="eyebrow">SESI BARU</div><h2>Mulai dengan file laporan</h2><p>Pilih beberapa file nominatif sekaligus atau periksa satu folder beserta subfoldernya. File sumber tidak diubah.</p></div><div class="actions"><button class="secondary" onclick={() => discover('files')} disabled={busy}>Pilih file</button><button class="primary" onclick={() => discover('folder')} disabled={busy}>{busy ? 'Memindai…' : 'Pilih folder'}</button></div></section>
 
     <section class="dashboard-scope"><label for="sharepoint-url">URL folder SharePoint / OneDrive publik (Anyone)</label><div class="actions"><input id="sharepoint-url" type="url" bind:value={sharepointUrl} placeholder="https://…sharepoint.com/…" /><button class="primary" onclick={discoverSharePoint} disabled={busy || !sharepointUrl.trim()}>Ambil file</button></div></section>
 
-    <section class="dashboard-scope"><div><span class="eyebrow">PERIODE LAPORAN</span><label class="month-label"><input type="month" bind:value={dashboardMonth} onchange={changeDashboardMonth} /> <span>· tiap bulan dihitung terpisah</span></label></div></section>
+    <section class="dashboard-scope"><div><span class="eyebrow">PERIODE LAPORAN</span><label class="month-label"><input type="month" bind:value={dashboardMonth} onchange={changeDashboardMonth} /> <span>· tiap bulan dihitung terpisah</span></label></div><button class="secondary" onclick={exportDashboard} disabled={busy || !serviceReady}>Ekspor dashboard XLSX</button></section>
     {#if dashboard?.platforms.length}
       <section class="metric-grid">{#each dashboard.platforms as platform (platform.platform_name)}
         <article class="metric-card"><div class="metric-title">{platform.platform_name}</div><div class="metric-sub">{platform.loan_rows.toLocaleString('id-ID')} pinjaman · total outstanding Rp {platform.outstanding_amount.toLocaleString('id-ID')}</div><div class="metric-pair"><div><small>TWP 90 · DPD &gt; 90 / total outstanding</small><strong>{platform.twp90_percent == null ? 'N/A' : `${platform.twp90_percent.toFixed(2)}%`}</strong><span>Rp {platform.twp90_amount.toLocaleString('id-ID')}</span></div><div><small>NPF Gross · KOL 3–5 / KOL valid 1–5</small><strong>{platform.npf_gross_percent == null ? 'N/A' : `${platform.npf_gross_percent.toFixed(2)}%`}</strong><span>Rp {platform.npf_gross_amount.toLocaleString('id-ID')} / Rp {platform.npf_valid_outstanding.toLocaleString('id-ID')} · DPD kosong {platform.missing_dpd_rows} · KOL kosong {platform.missing_kol_rows}</span></div></div></article>
@@ -227,8 +302,20 @@
           {#each candidates as item (item.path)}<tr><td><input type="checkbox" checked={selected.has(item.path)} disabled={item.status !== 'ready'} onchange={() => toggle(item.path)} aria-label={`Pilih ${item.file_name}`} /></td><td><strong>{item.file_name}</strong><small>{item.relative_path}</small></td><td><input class="meta-input" bind:value={item.platform_name} placeholder={item.platform_hint ?? 'Pilih platform'} aria-label={`Platform ${item.file_name}`} /></td><td><input class="meta-input month" type="month" bind:value={item.reporting_period} aria-label={`Periode ${item.file_name}`} /></td><td>{(item.size_bytes / 1024 / 1024).toFixed(1)} MB</td><td><span class:good={item.status === 'ready'} class="pill">{item.message ?? item.status}</span></td></tr>{/each}
         </tbody></table></div>
       </section>
+    {:else if !dashboard?.platforms.length}
+      <section class="empty"><div class="empty-icon">↥</div><h3>Belum ada data di sesi ini</h3><p>Data tetap berada di perangkat. Ekspor hasil sebelum menutup aplikasi jika ingin menyimpannya.</p><button class="primary" onclick={() => discover('files')} disabled={busy}>Pilih file nominatif</button></section>
+    {/if}
+
+    {:else if view === 'loans'}
+      <section class="analysis-section"><div class="section-heading"><div><h2>Data pinjaman</h2><p>Pencarian dan rincian berdasarkan periode, identitas ditampilkan tersamarkan.</p></div></div>
+        <div class="borrower-filters"><input type="month" bind:value={dashboardMonth} onchange={() => { loanOffset = 0; loadLoans() }} aria-label="Periode pinjaman" /><input bind:value={loanSearch} placeholder="Cari platform, lender, borrower atau ID pinjaman" aria-label="Cari pinjaman" onkeydown={(event) => { if (event.key === 'Enter') { loanOffset = 0; loadLoans() } }} /><button class="secondary" onclick={() => { loanOffset = 0; loadLoans() }}>Cari</button></div>
+        <div class="table-wrap"><table><thead><tr><th>Platform</th><th>Lender</th><th>Borrower</th><th>ID pinjaman</th><th>Outstanding</th><th>KOL / DPD</th><th>Sumber</th></tr></thead><tbody>{#each loans as loan}<tr><td>{loan.platform_name}</td><td>{loan.lender_name ?? '—'}</td><td>{loan.borrower_name ?? '—'}<small>{loan.borrower_ref ?? 'Tidak dapat dicocokkan'}</small></td><td>{loan.loan_id ?? '—'}</td><td>{loan.outstanding_amount == null ? 'N/A' : `Rp ${loan.outstanding_amount.toLocaleString('id-ID')}`}</td><td>{loan.quality_code ?? '—'} / {loan.days_past_due ?? '—'}</td><td>{loan.source_file}<small>Baris {loan.source_row_no}</small></td></tr>{/each}</tbody></table></div>
+        <div class="pagination"><span>{loanTotal.toLocaleString('id-ID')} pinjaman</span><div><button class="secondary" disabled={loanOffset === 0} onclick={() => { loanOffset = Math.max(0, loanOffset - 50); loadLoans() }}>Sebelumnya</button><button class="secondary" disabled={loanOffset + 50 >= loanTotal} onclick={() => { loanOffset += 50; loadLoans() }}>Berikutnya</button></div></div>
+      </section>
     {:else}
-      <section class="empty"><div class="empty-icon">↥</div><h3>Belum ada data di sesi ini</h3><p>Data tetap berada di perangkat. Ekspor hasil belum tersedia; data sesi dibersihkan saat aplikasi dibuka kembali.</p><button class="primary" onclick={() => discover('files')} disabled={busy}>Pilih file nominatif</button></section>
+      <section class="analysis-section"><div class="section-heading"><div><h2>Submission sesi ini</h2><p>Menghapus submission hanya menghapus data dari sesi, bukan file sumber.</p></div></div>
+        <div class="table-wrap"><table><thead><tr><th>File</th><th>Platform</th><th>Periode</th><th>Baris</th><th>Diimpor</th><th></th></tr></thead><tbody>{#each submissions as item (item.submission_id)}<tr><td>{item.file_name}</td><td>{item.platform_name}</td><td>{item.reporting_period.slice(0,7)}</td><td>{item.accepted_rows.toLocaleString('id-ID')}</td><td>{new Date(item.created_at).toLocaleString('id-ID')}</td><td><button class="secondary" disabled={busy} onclick={() => deleteSubmission(item)}>Hapus</button></td></tr>{/each}</tbody></table></div>
+      </section>
     {/if}
 
     <footer>{#if storage}<span>Penyimpanan sesi: {storage.location} · {(storage.used_bytes / 1024 / 1024).toFixed(0)} MB terpakai</span>{/if}<span>Analisis memerlukan pemeriksaan cakupan dan sumber data.</span></footer>

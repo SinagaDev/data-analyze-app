@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open, save } from '@tauri-apps/plugin-dialog'
 
 export type Candidate = {
   path: string
@@ -31,6 +31,10 @@ export async function selectImportSource(kind: 'files' | 'folder') {
   })
   if (!selected) return []
   return Array.isArray(selected) ? selected : [selected]
+}
+
+export async function selectExportDestination(month: string) {
+  return save({ defaultPath: `nominatif-${month}.xlsx`, filters: [{ name: 'Excel', extensions: ['xlsx'] }] })
 }
 
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
