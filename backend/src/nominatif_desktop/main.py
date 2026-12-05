@@ -1073,6 +1073,24 @@ def lender_kol_distribution(reporting_period: date, platforms_json: str = ""):
                          "missing_outstanding_rows": coverage[2]}}
 
 
+@app.get("/api/v1/dashboard/borrower-loans")
+def borrower_loans(reporting_period: date, borrower_key: str, platforms_json: str = "", offset: int = 0, limit: int = 50):
+    if not re.fullmatch(r"[a-f0-9]{64}", borrower_key):
+        raise HTTPException(422, "Identitas borrower tidak valid.")
+    names = selected_platforms(platforms_json)
+    offset, limit = max(offset, 0), min(max(limit, 1), 200)
+    where = "reporting_period=? AND borrower_match_key=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))"
+    params = [reporting_period, borrower_key, bool(names), names]
+    with DB_LOCK, database_connection() as db:
+        total = db.execute(f"SELECT count(*) FROM loans WHERE {where}", params).fetchone()[0]
+        rows = db.execute(f"""SELECT platform_name, lender_name, loan_id, contract_no, quality_code,
+            days_past_due, outstanding_amount, source_file, source_row_no FROM loans WHERE {where}
+            ORDER BY platform_name, submission_id, source_row_no LIMIT ? OFFSET ?""", [*params, limit, offset]).fetchall()
+    return {"total": total, "items": [{"platform_name": r[0], "lender_name": r[1], "loan_id": r[2],
+        "contract_no": r[3], "quality_code": r[4], "days_past_due": r[5],
+        "outstanding_amount": str(r[6]) if r[6] is not None else None, "source_file": r[7], "source_row_no": r[8]} for r in rows]}
+
+
 @app.post("/api/v1/exports/dashboard")
 def export_dashboard(payload: ExportRequest):
     from openpyxl import Workbook

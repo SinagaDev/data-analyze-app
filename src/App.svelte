@@ -15,7 +15,7 @@
   let selected = new Set<string>()
   let storage: { location: string; used_bytes: number; free_bytes: number } | null = null
   let dashboardMonth = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`
-  type Summary = { reporting_period: string; platforms: { platform_name: string; loan_rows: number; outstanding_amount: number | null; twp90_amount: number | null; twp90_percent: number | null; npf_gross_amount: number | null; npf_valid_outstanding: number | null; npf_gross_percent: number | null; missing_dpd_rows: number; missing_kol_rows: number }[] }
+  type Summary = { reporting_period: string; platforms: { platform_name: string; loan_rows: number; outstanding_amount: number | null; twp90_amount: number | null; twp90_percent: number | null; npf_gross_amount: number | null; npf_valid_outstanding: number | null; npf_gross_percent: number | null; missing_dpd_rows: number; missing_kol_rows: number; missing_amount_rows: number; negative_amount_rows: number }[] }
   let dashboard: Summary | null = null
   type Lender = { platform_name: string; lender_ref: string; lender_name: string; lender_key_type: string; outstanding_amount: number; platform_outstanding: number; lender_share_percent: number | null; loan_count: number; borrower_count: number; quality_codes: { code: string | null; outstanding_amount: number; outstanding_share_percent: number | null; loan_count: number }[] }
   type Borrower = { borrower_key: string; borrower_ref: string; borrower_name: string; total_outstanding: number | null; platform_count: number; criteria_flags: { platforms_gt3: boolean; outstanding_gt_100m: boolean; kol_3_5: boolean; quality_different: boolean; within_platform_difference: boolean; across_platform_difference: boolean }; within_platform_difference: boolean; across_platform_difference: boolean; platforms: { platform_name: string; outstanding_amount: number | null; quality_codes: number[] }[] }
@@ -30,6 +30,54 @@
   let availablePlatforms: string[] = []
   let dashboardRequest = 0
   let latestRun: { status: string; completed_at: string | null } | null = null
+  let comparisonMonth = dashboardMonth
+  let comparison: { current: Summary; previous: Summary } | null = null
+  type Evidence = { platform_name: string; lender_name: string | null; loan_id: string | null; contract_no: string | null; quality_code: number | null; days_past_due: number | null; outstanding_amount: string | null; source_file: string; source_row_no: number }
+  let evidenceBorrower: Borrower | null = null
+  let evidenceItems: Evidence[] = []
+  let evidenceTotal = 0
+  let evidenceOffset = 0
+  let evidenceMonth = ''
+  let evidencePlatforms: string[] = []
+
+  async function showEvidence(borrower: Borrower, offset = 0) {
+    evidenceBorrower = borrower
+    evidenceOffset = offset
+    const params = new URLSearchParams({ reporting_period: `${evidenceMonth}-01`, borrower_key: borrower.borrower_key,
+      platforms_json: JSON.stringify(evidencePlatforms), limit: '50', offset: String(offset) })
+    try {
+      const result = await api<{ items: Evidence[]; total: number }>(`/dashboard/borrower-loans?${params}`)
+      evidenceItems = result.items
+      evidenceTotal = result.total
+    } catch (error) { serviceError = error instanceof Error ? error.message : 'Rincian pinjaman gagal dimuat.' }
+  }
+
+  function openEvidence(borrower: Borrower) {
+    serviceError = ''
+    evidenceMonth = dashboardMonth
+    evidencePlatforms = [...selectedPlatforms]
+    evidenceItems = []
+    evidenceTotal = 0
+    void showEvidence(borrower)
+  }
+
+  async function compareMonths() {
+    if (!comparisonMonth || !dashboardMonth) return
+    busy = true
+    serviceError = ''
+    const month = dashboardMonth
+    const otherMonth = comparisonMonth
+    const platforms = JSON.stringify(selectedPlatforms)
+    try {
+      const scope = `&platforms_json=${encodeURIComponent(platforms)}`
+      const [current, previous] = await Promise.all([
+        api<Summary>(`/dashboard/summary?reporting_period=${month}-01${scope}`),
+        api<Summary>(`/dashboard/summary?reporting_period=${otherMonth}-01${scope}`),
+      ])
+      if (month === dashboardMonth && otherMonth === comparisonMonth && platforms === JSON.stringify(selectedPlatforms)) comparison = { current, previous }
+    } catch (error) { serviceError = error instanceof Error ? error.message : 'Perbandingan bulan gagal.' }
+    finally { busy = false }
+  }
 
   async function startAnalysis() {
     busy = true
@@ -114,6 +162,7 @@
   async function changeDashboardMonth() {
     borrowerOffset = 0
     selectedPlatforms = []
+    comparison = null
     await refreshDashboard()
   }
 
@@ -186,6 +235,7 @@
     busy = true
     try {
       await api(`/submissions/${item.submission_id}`, { method: 'DELETE' })
+      comparison = null
       await loadSubmissions()
       statusMessage = 'Submission dihapus dari sesi dan ringkasan diperbarui.'
     } catch (error) { serviceError = error instanceof Error ? error.message : 'Penghapusan gagal.' }
@@ -211,6 +261,7 @@
       const path = editingLoan ? `/loans/${editingLoan.submission_id}/${editingLoan.source_row_no}` : '/loans'
       await api(path, { method: editingLoan ? 'PUT' : 'POST', body: JSON.stringify(payload) })
       loanDialog = false
+      comparison = null
       hasSessionData = true
       await loadLoans()
       statusMessage = 'Pinjaman tersimpan dan analisis diperbarui.'
@@ -223,6 +274,7 @@
     busy = true
     try {
       await api(`/loans/${loan.submission_id}/${loan.source_row_no}`, { method: 'DELETE' })
+      comparison = null
       await loadLoans()
       statusMessage = 'Pinjaman dihapus dan analisis diperbarui.'
     } catch (error) { serviceError = error instanceof Error ? error.message : 'Pinjaman gagal dihapus.' }
@@ -302,7 +354,7 @@
           path: item.path, expected_sha256: item.sha256, platform_name: item.platform_name?.trim(), reporting_period: `${item.reporting_period}-01`,
         })) }),
       })
-      if (result.committed) hasSessionData = true
+      if (result.committed) { hasSessionData = true; comparison = null }
       statusMessage = `${result.committed} file tersimpan · ${result.failed} gagal. ${result.items.filter(item => item.status === 'committed').map(item => `${item.file_name}: ${item.rows} baris`).join(' · ')}`
       const committedPaths = new Set(files.filter((_, index) => result.items[index]?.status === 'committed').map(item => item.path))
       candidates = candidates.filter(item => !committedPaths.has(item.path))
@@ -341,12 +393,19 @@
     <section class="dashboard-scope"><label for="sharepoint-url">URL folder SharePoint / OneDrive publik (Anyone)</label><div class="actions"><input id="sharepoint-url" type="url" bind:value={sharepointUrl} placeholder="https://…sharepoint.com/…" /><button class="primary" onclick={discoverSharePoint} disabled={busy || !sharepointUrl.trim()}>Ambil file</button></div></section>
 
     <section class="dashboard-scope"><div><span class="eyebrow">PERIODE LAPORAN</span><label class="month-label"><input type="month" bind:value={dashboardMonth} onchange={changeDashboardMonth} /> <span>· tiap bulan dihitung terpisah</span></label><small>{latestRun?.completed_at ? `Analisis terakhir untuk cakupan terpilih: ${new Date(latestRun.completed_at).toLocaleString('id-ID')}` : 'Belum ada analisis untuk cakupan terpilih'}</small></div><div class="actions"><button class="secondary" onclick={startAnalysis} disabled={busy || !serviceReady}>Jalankan analisis</button><button class="secondary" onclick={exportDashboard} disabled={busy || !serviceReady}>Ekspor dashboard XLSX</button></div></section>
-    <section class="analysis-section"><div class="section-heading"><div><h2>Platform dalam tampilan dan ekspor</h2><p>Tanpa pilihan, semua platform ditampilkan. Pilih satu atau beberapa platform untuk membatasi hasil.</p></div><button class="secondary" onclick={() => { selectedPlatforms = []; borrowerOffset = 0; refreshDashboard() }}>Pilih semua</button></div><div class="borrower-filters"><select multiple bind:value={selectedPlatforms} onchange={() => { borrowerOffset = 0; refreshDashboard() }} aria-label="Pilih platform">{#each availablePlatforms as platform}<option value={platform}>{platform}</option>{/each}</select></div></section>
+    <section class="analysis-section"><div class="section-heading"><div><h2>Platform dalam tampilan dan ekspor</h2><p>Tanpa pilihan, semua platform ditampilkan. Pilih satu atau beberapa platform untuk membatasi hasil.</p></div><button class="secondary" onclick={() => { selectedPlatforms = []; comparison = null; borrowerOffset = 0; refreshDashboard() }}>Pilih semua</button></div><div class="borrower-filters"><select multiple bind:value={selectedPlatforms} onchange={() => { comparison = null; borrowerOffset = 0; refreshDashboard() }} aria-label="Pilih platform">{#each availablePlatforms as platform}<option value={platform}>{platform}</option>{/each}</select></div></section>
     {#if dashboard?.platforms.length}
       <section class="metric-grid">{#each dashboard.platforms as platform (platform.platform_name)}
-        <article class="metric-card"><div class="metric-title">{platform.platform_name}</div><div class="metric-sub">{platform.loan_rows.toLocaleString('id-ID')} pinjaman · total outstanding Rp {platform.outstanding_amount?.toLocaleString('id-ID') ?? 'N/A'}</div><div class="metric-pair"><div><small>TWP 90 · DPD &gt; 90 / total outstanding</small><strong>{platform.twp90_percent == null ? 'N/A' : `${platform.twp90_percent.toFixed(2)}%`}</strong><span>Rp {platform.twp90_amount?.toLocaleString('id-ID') ?? 'N/A'}</span></div><div><small>NPF Gross · KOL 3–5 / KOL valid 1–5</small><strong>{platform.npf_gross_percent == null ? 'N/A' : `${platform.npf_gross_percent.toFixed(2)}%`}</strong><span>Rp {platform.npf_gross_amount?.toLocaleString('id-ID') ?? 'N/A'} / Rp {platform.npf_valid_outstanding?.toLocaleString('id-ID') ?? 'N/A'} · DPD kosong {platform.missing_dpd_rows} · KOL kosong {platform.missing_kol_rows}</span></div></div></article>
+        <article class="metric-card"><div class="metric-title">{platform.platform_name}</div><div class="metric-sub">{platform.loan_rows.toLocaleString('id-ID')} pinjaman · total outstanding Rp {platform.outstanding_amount?.toLocaleString('id-ID') ?? 'N/A'}</div><div class="metric-pair"><div><small>TWP 90 · DPD &gt; 90 / total outstanding</small><strong>{platform.twp90_percent == null ? 'N/A' : `${platform.twp90_percent.toFixed(2)}%`}</strong><span>Rp {platform.twp90_amount?.toLocaleString('id-ID') ?? 'N/A'}</span></div><div><small>NPF Gross · KOL 3–5 / KOL valid 1–5</small><strong>{platform.npf_gross_percent == null ? 'N/A' : `${platform.npf_gross_percent.toFixed(2)}%`}</strong><span>Rp {platform.npf_gross_amount?.toLocaleString('id-ID') ?? 'N/A'} / Rp {platform.npf_valid_outstanding?.toLocaleString('id-ID') ?? 'N/A'}</span></div></div><div class="metric-sub">DPD kosong {platform.missing_dpd_rows} · KOL kosong {platform.missing_kol_rows} · Outstanding kosong {platform.missing_amount_rows} · Outstanding negatif {platform.negative_amount_rows}</div></article>
       {/each}</section>
     {/if}
+
+    <section class="analysis-section"><div class="section-heading"><div><h2>Bandingkan periode</h2><p>Posisi tiap bulan dihitung terpisah. Pilihan platform berlaku pada kedua periode.</p></div></div>
+      <div class="borrower-filters"><label>Bandingkan dengan <input type="month" bind:value={comparisonMonth} onchange={() => comparison = null} aria-label="Periode pembanding" /></label><button class="secondary" onclick={compareMonths} disabled={busy}>Bandingkan</button></div>
+      {#if comparison}<div class="table-wrap"><table><thead><tr><th>Platform</th><th>Periode</th><th>Outstanding</th><th>TWP 90</th><th>NPF Gross</th></tr></thead><tbody>
+        {#each [comparison.previous, comparison.current] as summary}{#each summary.platforms as platform}<tr><td>{platform.platform_name}</td><td>{summary.reporting_period.slice(0,7)}</td><td>{platform.outstanding_amount == null ? 'N/A' : `Rp ${platform.outstanding_amount.toLocaleString('id-ID')}`}</td><td>{platform.twp90_percent == null ? 'N/A' : `${platform.twp90_percent.toFixed(2)}%`}</td><td>{platform.npf_gross_percent == null ? 'N/A' : `${platform.npf_gross_percent.toFixed(2)}%`}</td></tr>{/each}{/each}
+      </tbody></table></div>{#if !comparison.previous.platforms.length || !comparison.current.platforms.length}<p class="empty-inline">Salah satu periode tidak memiliki data pada cakupan terpilih.</p>{/if}{/if}
+    </section>
 
     <section class="analysis-section"><div class="section-heading"><div><div class="eyebrow">SKENARIO 2</div><h2>Porsi pemberi dana & kualitas pendanaan</h2></div><span>{dashboardMonth}</span></div>
       {#if lenders.length}<div class="table-wrap"><table><thead><tr><th>Platform</th><th>Pemberi dana</th><th>Porsi platform</th><th>Outstanding</th><th>KOL 1–5 dan tidak terklasifikasi</th><th>Pinjaman / borrower</th></tr></thead><tbody>
@@ -357,7 +416,7 @@
     <section class="analysis-section"><div class="section-heading"><div><div class="eyebrow">SKENARIO 3 & 4</div><h2>Eksposur borrower dan perbedaan KOL</h2><p>Masuk bila ada sedikitnya 4 platform positif, total di atas Rp100 juta, KOL 3–5, atau KOL berbeda. Identitas tidak valid/tidak tersedia: {missingIdentityRows.toLocaleString('id-ID')} baris.</p></div><span>{borrowerTotal.toLocaleString('id-ID')} borrower cocok</span></div>
       <div class="borrower-filters"><input bind:value={borrowerSearch} onkeydown={(event) => event.key === 'Enter' && applyBorrowerFilters()} placeholder="Cari nama, identitas tersamarkan, atau platform" aria-label="Cari borrower" /><select bind:value={borrowerCriterion} aria-label="Filter kriteria"><option value="all">Semua kriteria</option><option value="platforms_gt3">Lebih dari 3 platform</option><option value="outstanding_gt_100m">Di atas Rp100 juta</option><option value="kol_3_5">KOL 3–5</option><option value="within_platform_difference">KOL berbeda dalam platform</option><option value="across_platform_difference">KOL berbeda lintas platform</option><option value="quality_different">Semua borrower dengan KOL berbeda</option></select><button class="secondary" onclick={applyBorrowerFilters}>Cari / filter</button></div>
       {#if borrowers.length}<div class="table-wrap"><table><thead><tr><th>Borrower</th><th>Total / platform</th><th>Flag</th><th>Rincian platform dan KOL</th></tr></thead><tbody>
-        {#each borrowers as borrower (borrower.borrower_key)}<tr><td><strong>{borrower.borrower_name || 'Nama tidak tersedia'}</strong><small>{borrower.borrower_ref}</small></td><td>Rp {borrower.total_outstanding?.toLocaleString('id-ID') ?? 'N/A'}<small>{borrower.platform_count} platform positif</small></td><td>{#if borrower.criteria_flags.platforms_gt3}<span class="flag">&gt;3 platform</span>{/if}{#if borrower.criteria_flags.outstanding_gt_100m}<span class="flag">&gt;Rp100 jt</span>{/if}{#if borrower.criteria_flags.kol_3_5}<span class="flag">KOL 3–5</span>{/if}{#if borrower.criteria_flags.quality_different}<span class="flag">KOL berbeda</span>{/if}{#if borrower.within_platform_difference}<small>Berbeda dalam platform</small>{/if}{#if borrower.across_platform_difference}<small>Berbeda lintas platform</small>{/if}</td><td>{#each borrower.platforms as platform (platform.platform_name)}<span class="kol-chip">{platform.platform_name} · {platform.quality_codes.join(', ') || 'KOL tidak diketahui'}</span>{/each}</td></tr>{/each}
+        {#each borrowers as borrower (borrower.borrower_key)}<tr><td><button class="secondary" onclick={() => openEvidence(borrower)}>{borrower.borrower_name || 'Nama tidak tersedia'}</button><small>{borrower.borrower_ref}</small></td><td>Rp {borrower.total_outstanding?.toLocaleString('id-ID') ?? 'N/A'}<small>{borrower.platform_count} platform positif</small></td><td>{#if borrower.criteria_flags.platforms_gt3}<span class="flag">&gt;3 platform</span>{/if}{#if borrower.criteria_flags.outstanding_gt_100m}<span class="flag">&gt;Rp100 jt</span>{/if}{#if borrower.criteria_flags.kol_3_5}<span class="flag">KOL 3–5</span>{/if}{#if borrower.criteria_flags.quality_different}<span class="flag">KOL berbeda</span>{/if}{#if borrower.within_platform_difference}<small>Berbeda dalam platform</small>{/if}{#if borrower.across_platform_difference}<small>Berbeda lintas platform</small>{/if}</td><td>{#each borrower.platforms as platform (platform.platform_name)}<span class="kol-chip">{platform.platform_name} · {platform.quality_codes.join(', ') || 'KOL tidak diketahui'}</span>{/each}</td></tr>{/each}
       </tbody></table></div>{:else}<p class="empty-inline">Tidak ada borrower untuk filter ini.</p>{/if}
       <div class="pagination"><span>Menampilkan {borrowerTotal ? borrowerOffset + 1 : 0}–{Math.min(borrowerOffset + 50, borrowerTotal)} dari {borrowerTotal.toLocaleString('id-ID')}</span><div><button class="secondary" onclick={() => moveBorrowerPage(-1)} disabled={borrowerOffset === 0}>Sebelumnya</button><button class="secondary" onclick={() => moveBorrowerPage(1)} disabled={borrowerOffset + 50 >= borrowerTotal}>Berikutnya</button></div></div>
     </section>
@@ -397,6 +456,15 @@
       <div class="confirm-actions"><button class="secondary" onclick={() => reviewOpen = false} disabled={busy}>Kembali</button><button class="primary" onclick={commitImport} disabled={busy}>{busy ? 'Menyimpan…' : 'Konfirmasi & impor'}</button></div>
     </dialog>
   </div>
+{/if}
+
+{#if evidenceBorrower}
+  <div class="modal-backdrop" role="presentation"><dialog open class="confirm-modal evidence-modal" aria-labelledby="evidence-title">
+    <h2 id="evidence-title">Rincian pinjaman borrower</h2><p>{evidenceBorrower.borrower_name || 'Nama tidak tersedia'} · {evidenceBorrower.borrower_ref} · {evidenceMonth}</p>
+    {#if serviceError}<div class="alert">{serviceError}</div>{/if}
+    <div class="table-wrap"><table><thead><tr><th>Platform / lender</th><th>Pinjaman</th><th>KOL / DPD</th><th>Outstanding</th><th>Sumber</th></tr></thead><tbody>{#each evidenceItems as item}<tr><td>{item.platform_name}<small>{item.lender_name ?? 'Tidak tersedia'}</small></td><td>{item.loan_id ?? item.contract_no ?? '—'}</td><td>{item.quality_code ?? '—'} / {item.days_past_due ?? '—'}</td><td>{item.outstanding_amount == null ? 'N/A' : `Rp ${Number(item.outstanding_amount).toLocaleString('id-ID')}`}</td><td>{item.source_file}<small>Baris {item.source_row_no}</small></td></tr>{/each}</tbody></table></div>
+    <div class="pagination"><span>{evidenceTotal.toLocaleString('id-ID')} pinjaman</span><div><button class="secondary" disabled={evidenceOffset === 0} onclick={() => evidenceBorrower && showEvidence(evidenceBorrower, Math.max(0, evidenceOffset - 50))}>Sebelumnya</button><button class="secondary" disabled={evidenceOffset + 50 >= evidenceTotal} onclick={() => evidenceBorrower && showEvidence(evidenceBorrower, evidenceOffset + 50)}>Berikutnya</button></div></div><div class="confirm-actions"><button class="secondary" onclick={() => evidenceBorrower = null}>Tutup</button></div>
+  </dialog></div>
 {/if}
 
 {#if loanDialog}

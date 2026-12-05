@@ -310,6 +310,18 @@ class DesktopCoreTests(unittest.TestCase):
             finally: book.close()
         finally: destination.unlink(missing_ok=True)
 
+    def test_borrower_evidence_respects_period_and_platform(self):
+        first = self.create_csv('first.csv', [['Lender A', '1234560101900001', '100', '1', '0']])
+        second = self.create_csv('second.csv', [['Lender B', '1234560101900001', '200', '3', '91']])
+        self.commit(first, 'A')
+        self.commit(second, 'B')
+        key = main.borrower_identity_hash('1234560101900001', None)[0]
+        result = main.borrower_loans(date(2026, 10, 1), key, '["B"]')
+        self.assertEqual(result['total'], 1)
+        self.assertEqual(result['items'][0]['source_file'], 'second.csv')
+        self.assertEqual(result['items'][0]['source_row_no'], 2)
+        self.assertEqual(main.borrower_loans(date(2026, 11, 1), key)['total'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -15,7 +15,7 @@ Audit: 5 December 2026. Scope: desktop PRD D1–D17 in `PRD.md` and the current 
 | D7 data model | Partial | DuckDB source, submission, loan, run and audit tables exist. Schema migrations, scenario versions, exact run inputs, issue/evidence tables, logical part lineage, cache invalidation, references and complete audit are missing. |
 | D8.1–D8.2 TWP90 and NPF | Partial | Monthly dashboard shows platform figures, missing DPD/KOL and excludes negative amounts. Formula boundary tests and selected-platform dashboard/export filtering exist. Complete coverage/negative detail, evidence, golden web reconciliation and approval remain. |
 | D8.3 lender composition | Partial | Platform-scoped lender groups and KOL distribution exist. More-than-50 grouping, full exports, evidence drilldown, coverage UI and golden reconciliation remain. |
-| D8.4 borrower and KOL differences | Partial | OR flags, within/across KOL and server pagination exist on Dashboard. Selected-platform filtering exists; loan/source drilldown, complete coverage and baseline reconciliation remain. Boundary tests are not yet exhaustive. |
+| D8.4 borrower and KOL differences | Partial | OR flags, within/across KOL and server pagination exist on Dashboard. Selected-platform filtering exists; borrower loan/source drilldown exists; complete coverage and baseline reconciliation remain. Boundary tests are not yet exhaustive. |
 | D9 web parity | Not complete | See surface inventory below. Desktop has basic loan create/edit/delete, submission history/deletion and dashboard XLSX export, but complete loan fields and validation, settings, scenario/finding workflows, comparisons and all exports do not yet match the web. No owner-approved deferrals. |
 | D10 jobs | Not complete | Commit and analysis run synchronously; job state machine, progress, cancellation, retries, coalescing, stale results and interruption handling are missing. |
 | D11 accessibility and UX | Partial | Initial dashboard and import UI exist. Inactive navigation is disabled. Keyboard/screen-reader and display scaling validation, progress, retry and detailed states remain. |
@@ -38,7 +38,7 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 | Submission upload, status, preview, validation, issues, commit, delete | Partial: local discovery/review/commit only; session history and deletion exist; job status, versioning and detailed issues are missing. |
 | Operators and settings | Missing. |
 | Analysis runs, coverage, findings and scenario catalog | Partial: monthly analysis can be started manually and its latest history displayed; full web run history, findings and scenario catalog remain missing. |
-| Resume and month comparisons | Missing. |
+| Resume and month comparisons | Partial: a dashboard comparison shows monthly TWP/NPF positions; full web resume and comparison parity remain missing. |
 | CSV/XLSX exports and evidence | Partial: dashboard XLSX includes summary, lender, borrower and loan sheets; CSV and full web export/evidence parity remain missing. |
 | Monitoring, scheduled sources and login | Intentionally excluded by D3; manual public SharePoint import is partial. |
 
