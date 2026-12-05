@@ -91,15 +91,6 @@
     }
   }
 
-  function filteredBorrowers() {
-    const query = borrowerSearch.trim().toLocaleLowerCase('id-ID')
-    return borrowers.filter(item => {
-      const matchesQuery = !query || `${item.borrower_name} ${item.borrower_ref} ${item.platforms.map(platform => platform.platform_name).join(' ')}`.toLocaleLowerCase('id-ID').includes(query)
-      const matchesCriterion = borrowerCriterion === 'all' || item.criteria_flags[borrowerCriterion as keyof Borrower['criteria_flags']]
-      return matchesQuery && matchesCriterion
-    })
-  }
-
   let sharepointUrl = ''
 
   async function discoverSharePoint() {
@@ -193,10 +184,10 @@
     <div class="brand-mark">NA</div>
     <div class="rail-label">WORKSPACE</div>
     <button class="nav active">◫ <span>Dashboard</span></button>
-    <button class="nav">▤ <span>Data pinjaman</span></button>
-    <button class="nav">⇄ <span>NIK & kualitas berbeda</span></button>
-    <button class="nav">▧ <span>Submission</span></button>
-    <button class="nav">⚙ <span>Pengaturan</span></button>
+    <button class="nav" disabled title="Belum tersedia">▤ <span>Data pinjaman</span></button>
+    <button class="nav" disabled title="Belum tersedia">⇄ <span>NIK & kualitas berbeda</span></button>
+    <button class="nav" disabled title="Belum tersedia">▧ <span>Submission</span></button>
+    <button class="nav" disabled title="Belum tersedia">⚙ <span>Pengaturan</span></button>
     <div class="rail-bottom"><span class:online={serviceReady}></span> {serviceReady ? 'Layanan lokal siap' : 'Menghubungkan'}</div>
   </aside>
 
@@ -224,8 +215,8 @@
 
     <section class="analysis-section"><div class="section-heading"><div><div class="eyebrow">SKENARIO 3 & 4</div><h2>Eksposur borrower dan perbedaan KOL</h2><p>Masuk bila ada sedikitnya 4 platform positif, total di atas Rp100 juta, KOL 3–5, atau KOL berbeda. Identitas tidak valid/tidak tersedia: {missingIdentityRows.toLocaleString('id-ID')} baris.</p></div><span>{borrowerTotal.toLocaleString('id-ID')} borrower cocok</span></div>
       <div class="borrower-filters"><input bind:value={borrowerSearch} onkeydown={(event) => event.key === 'Enter' && applyBorrowerFilters()} placeholder="Cari nama, identitas tersamarkan, atau platform" aria-label="Cari borrower" /><select bind:value={borrowerCriterion} aria-label="Filter kriteria"><option value="all">Semua kriteria</option><option value="platforms_gt3">Lebih dari 3 platform</option><option value="outstanding_gt_100m">Di atas Rp100 juta</option><option value="kol_3_5">KOL 3–5</option><option value="within_platform_difference">KOL berbeda dalam platform</option><option value="across_platform_difference">KOL berbeda lintas platform</option><option value="quality_different">Semua borrower dengan KOL berbeda</option></select><button class="secondary" onclick={applyBorrowerFilters}>Cari / filter</button></div>
-      {#if filteredBorrowers().length}<div class="table-wrap"><table><thead><tr><th>Borrower</th><th>Total / platform</th><th>Flag</th><th>Rincian platform dan KOL</th></tr></thead><tbody>
-        {#each filteredBorrowers() as borrower (borrower.borrower_key)}<tr><td><strong>{borrower.borrower_name || 'Nama tidak tersedia'}</strong><small>{borrower.borrower_ref}</small></td><td>Rp {borrower.total_outstanding.toLocaleString('id-ID')}<small>{borrower.platform_count} platform positif</small></td><td>{#if borrower.criteria_flags.platforms_gt3}<span class="flag">&gt;3 platform</span>{/if}{#if borrower.criteria_flags.outstanding_gt_100m}<span class="flag">&gt;Rp100 jt</span>{/if}{#if borrower.criteria_flags.kol_3_5}<span class="flag">KOL 3–5</span>{/if}{#if borrower.criteria_flags.quality_different}<span class="flag">KOL berbeda</span>{/if}{#if borrower.within_platform_difference}<small>Berbeda dalam platform</small>{/if}{#if borrower.across_platform_difference}<small>Berbeda lintas platform</small>{/if}</td><td>{#each borrower.platforms as platform (platform.platform_name)}<span class="kol-chip">{platform.platform_name} · {platform.quality_codes.join(', ') || 'KOL tidak diketahui'}</span>{/each}</td></tr>{/each}
+      {#if borrowers.length}<div class="table-wrap"><table><thead><tr><th>Borrower</th><th>Total / platform</th><th>Flag</th><th>Rincian platform dan KOL</th></tr></thead><tbody>
+        {#each borrowers as borrower (borrower.borrower_key)}<tr><td><strong>{borrower.borrower_name || 'Nama tidak tersedia'}</strong><small>{borrower.borrower_ref}</small></td><td>Rp {borrower.total_outstanding.toLocaleString('id-ID')}<small>{borrower.platform_count} platform positif</small></td><td>{#if borrower.criteria_flags.platforms_gt3}<span class="flag">&gt;3 platform</span>{/if}{#if borrower.criteria_flags.outstanding_gt_100m}<span class="flag">&gt;Rp100 jt</span>{/if}{#if borrower.criteria_flags.kol_3_5}<span class="flag">KOL 3–5</span>{/if}{#if borrower.criteria_flags.quality_different}<span class="flag">KOL berbeda</span>{/if}{#if borrower.within_platform_difference}<small>Berbeda dalam platform</small>{/if}{#if borrower.across_platform_difference}<small>Berbeda lintas platform</small>{/if}</td><td>{#each borrower.platforms as platform (platform.platform_name)}<span class="kol-chip">{platform.platform_name} · {platform.quality_codes.join(', ') || 'KOL tidak diketahui'}</span>{/each}</td></tr>{/each}
       </tbody></table></div>{:else}<p class="empty-inline">Tidak ada borrower untuk filter ini.</p>{/if}
       <div class="pagination"><span>Menampilkan {borrowerTotal ? borrowerOffset + 1 : 0}–{Math.min(borrowerOffset + 50, borrowerTotal)} dari {borrowerTotal.toLocaleString('id-ID')}</span><div><button class="secondary" onclick={() => moveBorrowerPage(-1)} disabled={borrowerOffset === 0}>Sebelumnya</button><button class="secondary" onclick={() => moveBorrowerPage(1)} disabled={borrowerOffset + 50 >= borrowerTotal}>Berikutnya</button></div></div>
     </section>
@@ -237,7 +228,7 @@
         </tbody></table></div>
       </section>
     {:else}
-      <section class="empty"><div class="empty-icon">↥</div><h3>Belum ada data di sesi ini</h3><p>Data tetap berada di perangkat. Hasil yang dibutuhkan dapat diekspor sebelum aplikasi ditutup.</p><button class="primary" onclick={() => discover('files')} disabled={busy}>Pilih file nominatif</button></section>
+      <section class="empty"><div class="empty-icon">↥</div><h3>Belum ada data di sesi ini</h3><p>Data tetap berada di perangkat. Ekspor hasil belum tersedia; data sesi dibersihkan saat aplikasi dibuka kembali.</p><button class="primary" onclick={() => discover('files')} disabled={busy}>Pilih file nominatif</button></section>
     {/if}
 
     <footer>{#if storage}<span>Penyimpanan sesi: {storage.location} · {(storage.used_bytes / 1024 / 1024).toFixed(0)} MB terpakai</span>{/if}<span>Analisis memerlukan pemeriksaan cakupan dan sumber data.</span></footer>

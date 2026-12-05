@@ -5,6 +5,8 @@ import hmac
 import json
 import os
 import calendar
+import csv
+import tempfile
 import re
 import secrets
 import shutil
@@ -499,13 +501,27 @@ def iter_source_rows(path: Path):
         return header, csv_data_rows()
     elif path.suffix.lower() == ".xlsx":
         from openpyxl import load_workbook
+
+        def outstanding_sheet(book):
+            available = [name for name in book.sheetnames if not re.search(r"hapus[\s_-]*buku|write[\s_-]*off", name, re.IGNORECASE)]
+            if not available:
+                raise ValueError("Workbook hanya berisi sheet Hapus Buku; pilih file outstanding.")
+            selected = next((name for name in available if "outstanding" in name.casefold() or "pendanaan" in name.casefold()), None)
+            return book[selected or (book.active.title if book.active.title in available else available[0])]
+
         workbook = load_workbook(path, read_only=True, data_only=True)
-        sheet = next((workbook[name] for name in workbook.sheetnames if "outstanding" in name.casefold() or "pendanaan" in name.casefold()), workbook.active)
+        try:
+            sheet = outstanding_sheet(workbook)
+        except Exception:
+            workbook.close()
+            raise
         header, header_row = [], 0
         for number, row in enumerate(sheet.iter_rows(values_only=True), start=1):
             values = [str(value or "") for value in row]
             if header_matches(values):
                 header, header_row = values, number
+                break
+            if number >= 20:
                 break
         if not header:
             workbook.close()
@@ -514,8 +530,8 @@ def iter_source_rows(path: Path):
 
         def xlsx_data_rows():
             book = load_workbook(path, read_only=True, data_only=True)
-            selected = next((book[name] for name in book.sheetnames if "outstanding" in name.casefold() or "pendanaan" in name.casefold()), book.active)
             try:
+                selected = outstanding_sheet(book)
                 for number, row in enumerate(selected.iter_rows(values_only=True), start=1):
                     if number > header_row:
                         yield number, [value if value is not None else "" for value in row]
@@ -573,8 +589,8 @@ def imports_commit(payload: CommitRequest):
             results.append({"file_name": Path(meta.path).name, "status": "failed", "message": item["message"]})
             continue
         source = Path(meta.path)
-        stat_before = source.stat()
         try:
+            stat_before = source.stat()
             if item["sha256"] != meta.expected_sha256:
                 raise ValueError("File berubah sejak tahap pemeriksaan. Pindai dan validasi ulang sebelum impor.")
             headers, rows = iter_source_rows(source)
@@ -593,29 +609,35 @@ def imports_commit(payload: CommitRequest):
                 try:
                     count = 0
                     source_rows = 0
-                    batch = []
-                    for row_no, values in rows:
-                        if not any(str(value).strip() for value in values if value is not None):
-                            continue
-                        source_rows += 1
-                        def val(key: str):
-                            index = mapping.get(key)
-                            return str(values[index]).strip() if index is not None and index < len(values) and values[index] not in (None, "") else None
-                        amount = parse_number(val("outstanding_amount"))
-                        dpd = parse_number(val("days_past_due"))
-                        kol = parse_number(val("quality_code"))
-                        match_key, borrower_ref = borrower_identity_hash(val("borrower_identity_no"), val("borrower_birth_date"))
-                        batch.append((submission_id, row_no, meta.platform_name.strip(), val("lender_id"), val("lender_identity_no"), val("lender_name"),
-                            match_key, borrower_ref, val("borrower_name"), val("loan_id"), val("contract_no"),
-                            val("credit_grade"), int(dpd) if dpd is not None and dpd == dpd.to_integral_value() else None,
-                            amount, int(kol) if kol is not None and kol in (1, 2, 3, 4, 5) else None, source.name, meta.reporting_period))
-                        if len(batch) >= 10_000:
-                            db.executemany("INSERT INTO loans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", batch)
-                            count += len(batch)
-                            batch.clear()
-                    if batch:
-                        db.executemany("INSERT INTO loans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", batch)
-                        count += len(batch)
+                    null_marker = f"__NULL_{uuid.uuid4().hex}__"
+                    staged_path = None
+                    try:
+                        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=STAGING_DIR, delete=False) as staged:
+                            staged_path = Path(staged.name)
+                            csv_writer = csv.writer(staged, lineterminator="\n")
+                            def write_row(row):
+                                csv_writer.writerow([null_marker if value is None else value for value in row])
+                            for row_no, values in rows:
+                                if not any(str(value).strip() for value in values if value is not None):
+                                    continue
+                                source_rows += 1
+                                count += 1
+                                def val(key: str):
+                                    index = mapping.get(key)
+                                    return str(values[index]).strip() if index is not None and index < len(values) and values[index] not in (None, "") else None
+                                amount = parse_number(val("outstanding_amount"))
+                                dpd = parse_number(val("days_past_due"))
+                                kol = parse_number(val("quality_code"))
+                                match_key, borrower_ref = borrower_identity_hash(val("borrower_identity_no"), val("borrower_birth_date"))
+                                write_row((submission_id, row_no, meta.platform_name.strip(), val("lender_id"), val("lender_identity_no"), val("lender_name"),
+                                    match_key, borrower_ref, val("borrower_name"), val("loan_id"), val("contract_no"),
+                                    val("credit_grade"), int(dpd) if dpd is not None and dpd == dpd.to_integral_value() else None,
+                                    amount, int(kol) if kol is not None and kol in (1, 2, 3, 4, 5) else None, source.name, meta.reporting_period))
+                        if count:
+                            db.execute(f"COPY loans FROM ? (FORMAT CSV, AUTO_DETECT false, HEADER false, ESCAPE '\"', NULL '{null_marker}')", [str(staged_path)])
+                    finally:
+                        if staged_path is not None:
+                            staged_path.unlink(missing_ok=True)
                     stat_after = source.stat()
                     if (stat_before.st_size, stat_before.st_mtime_ns) != (stat_after.st_size, stat_after.st_mtime_ns):
                         raise ValueError("File berubah saat proses impor. Pindai ulang file sebelum melanjutkan.")
@@ -635,7 +657,8 @@ def imports_commit(payload: CommitRequest):
             batch_hashes.add(digest)
             affected_periods.add(meta.reporting_period.replace(day=1))
         except Exception as exc:
-            results.append({"file_name": source.name, "status": "failed", "message": str(exc)[:300]})
+            message = "Data tidak dapat disimpan. Periksa format dan rentang nilai pada file." if isinstance(exc, duckdb.Error) else str(exc)[:300]
+            results.append({"file_name": source.name, "status": "failed", "message": message})
     for period in sorted(affected_periods):
         run_analysis(period)
     return {"items": results, "committed": sum(item["status"] == "committed" for item in results),
@@ -653,10 +676,10 @@ def run_analysis(reporting_period: date) -> dict[str, Any]:
         run_id = str(uuid.uuid4())
         db.execute("INSERT INTO analysis_runs(run_id, reporting_period, status, input_fingerprint) VALUES (?, ?, 'running', ?)",
                    [run_id, reporting_period, input_fingerprint])
-        rows = db.execute("""SELECT platform_name, count(*), sum(outstanding_amount),
-            sum(CASE WHEN days_past_due > 90 THEN outstanding_amount ELSE 0 END),
-            sum(CASE WHEN quality_code IN (3,4,5) THEN outstanding_amount ELSE 0 END),
-            sum(CASE WHEN quality_code IN (1,2,3,4,5) THEN outstanding_amount ELSE 0 END)
+        rows = db.execute("""SELECT platform_name, count(*), sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0),
+            sum(CASE WHEN days_past_due > 90 THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0),
+            sum(CASE WHEN quality_code IN (3,4,5) THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0),
+            sum(CASE WHEN quality_code IN (1,2,3,4,5) THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0)
             FROM loans WHERE reporting_period=? GROUP BY platform_name""", [reporting_period]).fetchall()
         summary = [{"platform_name": name, "loan_rows": count, "outstanding_amount": str(total) if total is not None else None,
                     "twp90_amount": str(twp) if twp is not None else None, "npf_gross_amount": str(npf) if npf is not None else None,
@@ -819,8 +842,11 @@ def lender_kol_distribution(reporting_period: date):
         quality["loan_count"] += loans_count
         quality["borrower_count"] += borrowers
     items = list(result.values())
+    lender_counts: dict[str, int] = {}
     for item in items:
-        item["lender_count"] = sum(1 for other in items if other["platform_name"] == item["platform_name"])
+        lender_counts[item["platform_name"]] = lender_counts.get(item["platform_name"], 0) + 1
+    for item in items:
+        item["lender_count"] = lender_counts[item["platform_name"]]
         item["lender_share_percent"] = item["outstanding_amount"] / item["platform_outstanding"] * 100 if item["platform_outstanding"] else None
         item["quality_codes"] = [{**quality, "outstanding_share_percent": quality["outstanding_amount"] / item["outstanding_amount"] * 100 if item["outstanding_amount"] else None}
                                  for quality in item.pop("_quality").values()]
