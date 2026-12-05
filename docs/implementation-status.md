@@ -20,7 +20,7 @@ Audit: 5 December 2026. Scope: desktop PRD D1–D17 in `PRD.md` and the current 
 | D10 jobs | Not complete | Commit and analysis run synchronously; job state machine, progress, cancellation, retries, coalescing, stale results and interruption handling are missing. |
 | D11 accessibility and UX | Partial | Initial dashboard and import UI exist. Inactive navigation is disabled. Keyboard/screen-reader and display scaling validation, progress, retry and detailed states remain. |
 | D12 export, privacy and network | Not complete | Dashboard XLSX export, formula escaping, masked identity, export audit and a close warning are implemented; loan CSV export is also present; full export parity, native close-flow and large export verification remain. Local/offline architecture requires security testing. |
-| D13 performance | Not complete | Local synthetic benchmark below is preliminary. No Windows, 1m-row, 500 MB, XLSX, memory, disk, export or clean-machine measurement. |
+| D13 performance | Not complete | Local synthetic benchmark below is preliminary. A synthetic 1m-row Mac import was measured; Windows, 500 MB, large XLSX/export and clean-machine measurements remain. |
 | D14 acceptance | Not complete | See acceptance matrix below; no full AC has been signed off. |
 | D15 release | Partial | v0.1.3 prerelease has platform installers. Builds are unsigned and macOS is not notarized; clean-machine installs and release gate remain unverified. Source changes after that release are not in those installers. |
 | D16 risks | Open | Data semantics, full parity, secure lifecycle, performance and native release risks remain. |
@@ -57,7 +57,7 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 | 11 | Not run: process termination during commit/analysis and restart. |
 | 12 | Not run: web versus desktop golden-data reconciliation. |
 | 13 | Partial: XLSX sheets split at Excel row limit; exceeding that limit has not been tested. |
-| 14 | Partial: local middleware exists; native/local-origin and arbitrary-path threat tests remain. |
+| 14 | Partial: wrong-token, origin and Host checks are covered by TestClient; native/local-origin and arbitrary-path threat tests remain. |
 | 15 | Partial: dashboard XLSX and close warning exist; native save/close/reopen and cleanup remain unverified. |
 | 16 | Partial: mocked public SharePoint discovery tests; live Anyone link and offline end-to-end tests not run. |
 
@@ -72,3 +72,5 @@ On a MacBook Air M4, 16 GB RAM, macOS 27.2.1, a generated CSV of 100,000 identic
 ## Work after the audit
 
 The desktop adds a dashboard XLSX export, a close warning, a searchable loan list with basic create/edit/delete and session submission history/deletion. The export includes all matching borrower pages and all loan rows for the selected month, masks borrower identity, escapes spreadsheet formulas, splits long borrower/lender/loan sheets, saves atomically and refuses to overwrite source files. Automated synthetic tests cover 206 borrower rows, source protection and submission deletion. Full feature parity, native installer and large-file end-to-end verification remain open.
+
+A separate synthetic 1,000,000-row CSV test on the same Mac asserted all rows committed: commit took 16.53 s and three dashboard queries 0.27 s. The process peak RSS was about 681 MiB, including the Python test harness and DuckDB. All rows used identical synthetic values; the file was well below 500 MB and export was not measured.

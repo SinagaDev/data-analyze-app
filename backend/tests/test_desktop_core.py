@@ -360,6 +360,16 @@ class DesktopCoreTests(unittest.TestCase):
         finally:
             target.unlink(missing_ok=True)
 
+    def test_local_api_rejects_wrong_token_and_origin(self):
+        from fastapi.testclient import TestClient
+        with patch.object(main, 'TOKEN', 'synthetic-token'):
+            with TestClient(main.app, base_url='http://127.0.0.1') as client:
+                self.assertEqual(client.get('/api/v1/session/status').status_code, 401)
+                self.assertEqual(client.get('/api/v1/session/status', headers={'X-Session-Token': 'wrong'}).status_code, 401)
+                self.assertEqual(client.get('/api/v1/session/status', headers={'X-Session-Token': 'synthetic-token', 'Origin': 'https://untrusted.example'}).status_code, 403)
+                self.assertEqual(client.get('/api/v1/session/status', headers={'X-Session-Token': 'synthetic-token', 'Origin': 'tauri://localhost'}).status_code, 200)
+                self.assertEqual(client.get('/api/v1/health', headers={'Host': 'untrusted.example'}).status_code, 400)
+
 
 if __name__ == '__main__':
     unittest.main()
