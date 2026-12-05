@@ -132,6 +132,16 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertIsNone(summary['twp90_percent'])
         self.assertIsNone(summary['npf_gross_percent'])
 
+    def test_missing_outstanding_is_not_reported_as_zero(self):
+        path = self.create_csv('missing.csv', [['Lender', '1234560101900001', '', '3', '91']])
+        self.assertEqual(self.commit(path)['committed'], 1)
+        summary = main.dashboard_summary(date(2026, 10, 1))['platforms'][0]
+        self.assertIsNone(summary['outstanding_amount'])
+        self.assertIsNone(summary['twp90_amount'])
+        self.assertEqual(summary['missing_amount_rows'], 1)
+        borrower = main.borrower_exposures(date(2026, 10, 1))['items'][0]
+        self.assertIsNone(borrower['total_outstanding'])
+
     def test_staging_preserves_quoted_text_and_is_removed(self):
         name = 'Lender, "A"\nCabang'
         path = self.create_csv('quoted.csv', [[name, '1234560101900001', '100', '1', '0']])
@@ -262,6 +272,29 @@ class DesktopCoreTests(unittest.TestCase):
         result = main.start_analysis(main.AnalysisRequest(reporting_period='2026-10-01'))
         self.assertTrue(result['reused'])
         self.assertEqual(main.analysis_history(date(2026, 10, 1))['items'][0]['status'], 'completed')
+
+    def test_platform_scope_applies_to_all_analyses_and_export(self):
+        from uuid import uuid4
+        from json import dumps
+        rows = []
+        for platform, quality in [('A, Inc', 1), ('B', 3)]:
+            rows.append((str(uuid4()), 1, platform, 'lender', None, 'Lender', 'same-key', '••••0001', 'Borrower',
+                         None, None, None, 91, 100, quality, 'sample.csv', date(2026, 10, 1)))
+        with main.database_connection() as db:
+            db.executemany('INSERT INTO loans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', rows)
+        scope = dumps(['A, Inc'])
+        self.assertEqual([p['platform_name'] for p in main.dashboard_summary(date(2026, 10, 1), scope)['platforms']], ['A, Inc'])
+        self.assertEqual([p['platform_name'] for p in main.lender_kol_distribution(date(2026, 10, 1), scope)['items']], ['A, Inc'])
+        self.assertEqual(main.borrower_exposures(date(2026, 10, 1), platforms_json=scope)['total'], 0)
+        self.assertEqual(main.borrower_exposures(date(2026, 10, 1))['total'], 1)
+        destination = self.root.parent / f'{uuid4()}.xlsx'
+        try:
+            result = main.export_dashboard(main.ExportRequest(path=str(destination), reporting_period='2026-10-01', platforms=['A, Inc']))
+            self.assertEqual(result['loan_rows'], 1)
+            book = load_workbook(destination, read_only=True)
+            try: self.assertEqual(list(book['Pinjaman'].values)[1][0], 'A, Inc')
+            finally: book.close()
+        finally: destination.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

@@ -317,6 +317,7 @@ class AnalysisRequest(BaseModel):
 class ExportRequest(BaseModel):
     path: str = Field(min_length=1)
     reporting_period: date
+    platforms: list[str] = Field(default_factory=list, max_length=1000)
 
 
 class LoanInput(BaseModel):
@@ -883,8 +884,21 @@ def analysis_history(reporting_period: date):
                         "completed_at": row[3].isoformat() + 'Z' if row[3] else None} for row in rows]}
 
 
+def selected_platforms(value: str) -> list[str]:
+    if not value:
+        return []
+    try:
+        names = json.loads(value)
+    except (TypeError, ValueError):
+        raise HTTPException(422, "Pilihan platform tidak valid.")
+    if not isinstance(names, list) or len(names) > 1000 or any(not isinstance(name, str) or not name or len(name) > 120 for name in names):
+        raise HTTPException(422, "Pilihan platform tidak valid.")
+    return names
+
+
 @app.get("/api/v1/dashboard/summary")
-def dashboard_summary(reporting_period: date):
+def dashboard_summary(reporting_period: date, platforms_json: str = ""):
+    names = selected_platforms(platforms_json)
     with DB_LOCK, database_connection() as db:
         rows = db.execute("""SELECT platform_name, count(*) AS loan_rows,
             sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0) AS outstanding,
@@ -895,12 +909,13 @@ def dashboard_summary(reporting_period: date):
             count(*) FILTER (WHERE quality_code IS NULL) AS missing_kol,
             count(*) FILTER (WHERE outstanding_amount IS NULL) AS missing_amount,
             count(*) FILTER (WHERE outstanding_amount < 0) AS negative_amount
-            FROM loans WHERE reporting_period = ? GROUP BY platform_name ORDER BY platform_name""", [reporting_period]).fetchall()
+            FROM loans WHERE reporting_period = ? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
+            GROUP BY platform_name ORDER BY platform_name""", [reporting_period, bool(names), names]).fetchall()
     platforms = []
     for name, count, outstanding, twp90, npf, valid_kol, missing_dpd, missing_kol, missing_amount, negative_amount in rows:
-        platforms.append({"platform_name": name, "loan_rows": count, "outstanding_amount": float(outstanding or 0),
-            "twp90_amount": float(twp90 or 0), "twp90_percent": float(twp90 / outstanding * 100) if outstanding else None,
-            "npf_gross_amount": float(npf or 0), "npf_valid_outstanding": float(valid_kol or 0),
+        platforms.append({"platform_name": name, "loan_rows": count, "outstanding_amount": float(outstanding) if outstanding is not None else None,
+            "twp90_amount": float(twp90) if twp90 is not None else None, "twp90_percent": float(twp90 / outstanding * 100) if outstanding and twp90 is not None else None,
+            "npf_gross_amount": float(npf) if npf is not None else None, "npf_valid_outstanding": float(valid_kol) if valid_kol is not None else None,
             "npf_gross_percent": float(npf / valid_kol * 100) if valid_kol else None,
             "missing_dpd_rows": missing_dpd, "missing_kol_rows": missing_kol,
             "missing_amount_rows": missing_amount, "negative_amount_rows": negative_amount})
@@ -908,7 +923,8 @@ def dashboard_summary(reporting_period: date):
 
 
 @app.get("/api/v1/dashboard/borrower-exposures")
-def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0, search: str = "", criterion: str = "all"):
+def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0, search: str = "", criterion: str = "all", platforms_json: str = ""):
+    names = selected_platforms(platforms_json)
     limit = min(max(limit, 1), 200)
     criteria = {
         "platforms_gt3": "b.positive_platforms>3",
@@ -919,15 +935,15 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
         "across_platform_difference": "b.quality_platforms>1 AND k.code_count>1",
     }
     predicates = []
-    params: list[Any] = [reporting_period, reporting_period]
+    params: list[Any] = [reporting_period, bool(names), names, reporting_period, bool(names), names]
     if criterion in criteria:
         predicates.append(criteria[criterion])
     elif criterion != "all":
         raise HTTPException(status_code=422, detail="Filter borrower tidak dikenal.")
     query = search.strip().casefold()[:100]
     if query:
-        predicates.append("(lower(coalesce(b.borrower_name,'')) LIKE ? OR lower(coalesce(b.borrower_ref,'')) LIKE ? OR EXISTS (SELECT 1 FROM loans x WHERE x.borrower_match_key=b.match_key AND x.reporting_period=? AND lower(x.platform_name) LIKE ?))")
-        params.extend([f"%{query}%", f"%{query}%", reporting_period, f"%{query}%"])
+        predicates.append("(lower(coalesce(b.borrower_name,'')) LIKE ? OR lower(coalesce(b.borrower_ref,'')) LIKE ? OR EXISTS (SELECT 1 FROM loans x WHERE x.borrower_match_key=b.match_key AND x.reporting_period=? AND (NOT ? OR x.platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND lower(x.platform_name) LIKE ?))")
+        params.extend([f"%{query}%", f"%{query}%", reporting_period, bool(names), names, f"%{query}%"])
     filter_sql = " AND " + " AND ".join(predicates) if predicates else ""
     with DB_LOCK, database_connection() as db:
         base_query = """WITH borrower_platform AS (
@@ -936,7 +952,7 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
                 count(*) AS loan_count, bool_or(quality_code IN (3,4,5)) AS has_bad_kol,
                 count(DISTINCT quality_code) AS kol_count,
                 list_sort(list_distinct(list(quality_code) FILTER (WHERE quality_code IS NOT NULL))) AS quality_codes
-            FROM loans WHERE reporting_period=? AND borrower_match_key IS NOT NULL
+            FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND borrower_match_key IS NOT NULL
             GROUP BY borrower_match_key, platform_name
         ), borrower_summary AS (
             SELECT match_key, min(borrower_ref) AS borrower_ref, min(borrower_name) AS borrower_name, sum(amount) AS total_amount,
@@ -948,7 +964,7 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
             FROM borrower_platform GROUP BY match_key
         ), distinct_kols AS (
             SELECT borrower_match_key AS match_key, count(DISTINCT quality_code) AS code_count
-            FROM loans WHERE reporting_period=? AND borrower_match_key IS NOT NULL
+            FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND borrower_match_key IS NOT NULL
             GROUP BY borrower_match_key
         ) SELECT b.match_key, b.borrower_name, b.total_amount, b.positive_platforms, b.has_bad_kol,
             k.code_count, b.platforms, b.borrower_ref, b.within_difference, b.quality_platforms FROM borrower_summary b JOIN distinct_kols k USING(match_key)
@@ -957,17 +973,17 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
         total = db.execute(f"SELECT count(*) FROM ({filtered_query}) q", params).fetchone()[0]
         rows = db.execute(filtered_query + " ORDER BY b.total_amount DESC, b.match_key LIMIT ? OFFSET ?",
                           [*params, limit, offset]).fetchall()
-        missing_identity_rows = db.execute("SELECT count(*) FROM loans WHERE reporting_period=? AND borrower_match_key IS NULL", [reporting_period]).fetchone()[0]
+        missing_identity_rows = db.execute("SELECT count(*) FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND borrower_match_key IS NULL", [reporting_period, bool(names), names]).fetchone()[0]
     items = []
     for match_key, borrower_name, amount, platforms_count, has_bad, code_count, platform_rows, borrower_ref, within_sql, quality_platforms in rows:
         sets = [set(str(code) for code in (item["quality_codes"] or [])) for item in platform_rows]
         within_difference = bool(within_sql)
         across_difference = any(a != b for i, left in enumerate(sets) for right in sets[i + 1:] if left and right for a in left for b in right)
         quality_difference = within_difference or across_difference
-        platform_items = [{"platform_name": row["platform_name"], "outstanding_amount": float(row["amount"] or 0),
+        platform_items = [{"platform_name": row["platform_name"], "outstanding_amount": float(row["amount"]) if row["amount"] is not None else None,
                            "loan_count": row["loan_count"], "quality_codes": row["quality_codes"] or []} for row in platform_rows]
         items.append({"borrower_key": match_key, "borrower_ref": borrower_ref or "Tidak dapat dicocokkan", "borrower_name": borrower_name,
-            "total_outstanding": float(amount or 0), "platform_count": platforms_count, "has_kol_3_5": bool(has_bad),
+            "total_outstanding": float(amount) if amount is not None else None, "platform_count": platforms_count, "has_kol_3_5": bool(has_bad),
             "has_quality_variation": quality_difference, "within_platform_difference": within_difference,
             "across_platform_difference": across_difference,
             "criteria_flags": {"platforms_gt3": platforms_count > 3, "outstanding_gt_100m": (amount or 0) > 100000000,
@@ -980,19 +996,21 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
 
 
 @app.get("/api/v1/dashboard/lender-kol-distribution")
-def lender_kol_distribution(reporting_period: date):
+def lender_kol_distribution(reporting_period: date, platforms_json: str = ""):
+    names = selected_platforms(platforms_json)
+    scope_params = [reporting_period, bool(names), names]
     with DB_LOCK, database_connection() as db:
         platform_totals = {row[0]: row[1] for row in db.execute("""SELECT platform_name, sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0)
-            FROM loans WHERE reporting_period=? GROUP BY platform_name""", [reporting_period]).fetchall()}
+            FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) GROUP BY platform_name""", scope_params).fetchall()}
         lender_borrower_counts = {(row[0], row[1]): row[2] for row in db.execute("""WITH keyed AS (
             SELECT platform_name, borrower_match_key, CASE WHEN nullif(trim(lender_id),'') IS NOT NULL THEN 'id:' || trim(lender_id)
                 WHEN nullif(trim(lender_identity_no),'') IS NOT NULL THEN 'identity:' || trim(lender_identity_no)
                 WHEN nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NOT NULL
                     THEN 'name:' || regexp_replace(lower(trim(lender_name)),'[^[:alnum:]]','','g')
                 ELSE 'unassigned' END AS lender_key
-            FROM loans WHERE reporting_period=?
+            FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
         ) SELECT platform_name, lender_key, count(DISTINCT borrower_match_key) FROM keyed GROUP BY platform_name, lender_key""",
-            [reporting_period]).fetchall()}
+            scope_params).fetchall()}
         rows = db.execute("""WITH keyed AS (
             SELECT l.*, CASE WHEN nullif(trim(l.lender_id),'') IS NOT NULL THEN 'id:' || trim(l.lender_id)
                 WHEN nullif(trim(l.lender_identity_no),'') IS NOT NULL THEN 'identity:' || trim(l.lender_identity_no)
@@ -1003,11 +1021,11 @@ def lender_kol_distribution(reporting_period: date):
                     WHEN nullif(trim(l.lender_identity_no),'') IS NOT NULL THEN 'identity'
                     WHEN nullif(regexp_replace(lower(trim(coalesce(l.lender_name,''))),'[^[:alnum:]]','','g'),'') IS NOT NULL THEN 'name'
                     ELSE 'unassigned' END AS key_type
-            FROM loans l WHERE l.reporting_period=?
+            FROM loans l WHERE l.reporting_period=? AND (NOT ? OR l.platform_name IN (SELECT UNNEST(?::VARCHAR[])))
         ) SELECT platform_name, lender_key, lender_id, lender_name, key_type, quality_code,
             sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0), count(*), count(DISTINCT borrower_match_key)
             FROM keyed GROUP BY platform_name, lender_key, lender_id, lender_name, key_type, quality_code
-            ORDER BY platform_name, lender_name, lender_key, quality_code""", [reporting_period]).fetchall()
+            ORDER BY platform_name, lender_name, lender_key, quality_code""", scope_params).fetchall()
         coverage = db.execute("""SELECT count(*) FILTER (WHERE nullif(trim(lender_id),'') IS NULL
                 AND nullif(trim(lender_identity_no),'') IS NULL
                 AND nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NULL) AS missing_lender_rows,
@@ -1015,7 +1033,7 @@ def lender_kol_distribution(reporting_period: date):
                 AND nullif(trim(lender_identity_no),'') IS NULL
                 AND nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NULL),0) AS unassigned_outstanding,
             count(*) FILTER (WHERE outstanding_amount IS NULL) AS missing_outstanding_rows
-            FROM loans WHERE reporting_period=?""", [reporting_period]).fetchone()
+            FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))""", scope_params).fetchone()
     result: dict[tuple[str, str], dict[str, Any]] = {}
     for platform, key, lender_id, lender_name, key_type, kol, amount, loans_count, borrowers in rows:
         platform_total = platform_totals.get(platform) or 0
@@ -1054,6 +1072,8 @@ def export_dashboard(payload: ExportRequest):
 
     if payload.reporting_period.day != 1:
         raise HTTPException(400, "Periode harus dimulai pada tanggal pertama bulan.")
+    platforms_json = json.dumps(payload.platforms)
+    names = selected_platforms(platforms_json)
     destination = Path(payload.path).expanduser().resolve()
     if destination.suffix.lower() != ".xlsx" or not destination.parent.is_dir():
         raise HTTPException(400, "Pilih lokasi dan nama file XLSX yang valid.")
@@ -1077,19 +1097,19 @@ def export_dashboard(payload: ExportRequest):
             workbook = Workbook(write_only=True)
             scope = workbook.create_sheet("Cakupan")
             append(scope, ["Periode", payload.reporting_period.isoformat()])
-            append(scope, ["Cakupan", "Semua platform yang diimpor dalam periode ini"])
+            append(scope, ["Cakupan", ", ".join(names) if names else "Semua platform yang diimpor dalam periode ini"])
             append(scope, ["Definisi", "TWP90: DPD > 90 / outstanding valid; NPF: KOL 3–5 / outstanding KOL 1–5"])
             append(scope, ["Identitas", "NIK ditampilkan dalam bentuk tersamarkan; hasil memerlukan pemeriksaan manusia"])
             summary = workbook.create_sheet("Ringkasan")
             summary_columns = ["platform_name", "loan_rows", "outstanding_amount", "twp90_amount", "twp90_percent", "npf_gross_amount", "npf_valid_outstanding", "npf_gross_percent", "missing_dpd_rows", "missing_kol_rows", "missing_amount_rows", "negative_amount_rows"]
             append(summary, summary_columns)
-            for item in dashboard_summary(payload.reporting_period)["platforms"]:
+            for item in dashboard_summary(payload.reporting_period, platforms_json)["platforms"]:
                 append(summary, [item.get(key) for key in summary_columns])
             lenders = workbook.create_sheet("Lender KOL")
             lender_header = ["Platform", "Lender", "Kunci", "Outstanding lender", "Outstanding platform", "Porsi persen", "KOL", "Outstanding KOL", "Porsi KOL persen", "Pinjaman", "Borrower"]
             append(lenders, lender_header)
             lender_rows, lender_part = 0, 1
-            for lender in lender_kol_distribution(payload.reporting_period)["items"]:
+            for lender in lender_kol_distribution(payload.reporting_period, platforms_json)["items"]:
                 for quality in lender["quality_codes"]:
                     if lender_rows and lender_rows % 1_048_575 == 0:
                         lender_part += 1
@@ -1102,7 +1122,7 @@ def export_dashboard(payload: ExportRequest):
             append(borrower_sheet, borrower_header)
             offset, borrower_rows, borrower_part = 0, 0, 1
             while True:
-                result = borrower_exposures(payload.reporting_period, limit=200, offset=offset)
+                result = borrower_exposures(payload.reporting_period, limit=200, offset=offset, platforms_json=platforms_json)
                 for item in result["items"]:
                     if borrower_rows and borrower_rows % 1_048_575 == 0:
                         borrower_part += 1
@@ -1119,7 +1139,8 @@ def export_dashboard(payload: ExportRequest):
             append(evidence, headers)
             cursor = db.execute("""SELECT platform_name, lender_name, borrower_name, borrower_ref, loan_id, contract_no,
                 credit_grade, days_past_due, outstanding_amount, quality_code, source_file, source_row_no, reporting_period
-                FROM loans WHERE reporting_period=? ORDER BY platform_name, submission_id, source_row_no""", [payload.reporting_period])
+                FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
+                ORDER BY platform_name, submission_id, source_row_no""", [payload.reporting_period, bool(names), names])
             evidence_rows, part = 0, 1
             while batch := cursor.fetchmany(5000):
                 for row in batch:

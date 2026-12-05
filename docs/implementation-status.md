@@ -13,9 +13,9 @@ Audit: 5 December 2026. Scope: desktop PRD D1–D17 in `PRD.md` and the current 
 | D6.1a SharePoint | Partial | Public SharePoint folder/file links can stage supported files. Live Anyone link, offline handling, incomplete downloads, per-file errors, link forms and nested-folder parity need verification; private links are excluded. |
 | D6.2 parsing and validation | Partial | Basic CSV/XLSX, required headers, row review and atomic per-file commits exist. Sheet selection, full column mapping, configurable encoding/locale, issue accounting, write-off import, versions and detailed validation reports remain. |
 | D7 data model | Partial | DuckDB source, submission, loan, run and audit tables exist. Schema migrations, scenario versions, exact run inputs, issue/evidence tables, logical part lineage, cache invalidation, references and complete audit are missing. |
-| D8.1–D8.2 TWP90 and NPF | Partial | Monthly dashboard shows platform figures, missing DPD/KOL and excludes negative amounts. Formula boundary tests exist. Platform selection, complete coverage/negative detail, evidence, golden web reconciliation and approval remain. |
+| D8.1–D8.2 TWP90 and NPF | Partial | Monthly dashboard shows platform figures, missing DPD/KOL and excludes negative amounts. Formula boundary tests and selected-platform dashboard/export filtering exist. Complete coverage/negative detail, evidence, golden web reconciliation and approval remain. |
 | D8.3 lender composition | Partial | Platform-scoped lender groups and KOL distribution exist. More-than-50 grouping, full exports, evidence drilldown, coverage UI and golden reconciliation remain. |
-| D8.4 borrower and KOL differences | Partial | OR flags, within/across KOL and server pagination exist on Dashboard. Platform filters, loan/source drilldown, complete coverage and baseline reconciliation remain. Boundary tests are not yet exhaustive. |
+| D8.4 borrower and KOL differences | Partial | OR flags, within/across KOL and server pagination exist on Dashboard. Selected-platform filtering exists; loan/source drilldown, complete coverage and baseline reconciliation remain. Boundary tests are not yet exhaustive. |
 | D9 web parity | Not complete | See surface inventory below. Desktop has basic loan create/edit/delete, submission history/deletion and dashboard XLSX export, but complete loan fields and validation, settings, scenario/finding workflows, comparisons and all exports do not yet match the web. No owner-approved deferrals. |
 | D10 jobs | Not complete | Commit and analysis run synchronously; job state machine, progress, cancellation, retries, coalescing, stale results and interruption handling are missing. |
 | D11 accessibility and UX | Partial | Initial dashboard and import UI exist. Inactive navigation is disabled. Keyboard/screen-reader and display scaling validation, progress, retry and detailed states remain. |
@@ -32,7 +32,7 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 
 | Existing surface/API group | Desktop status |
 |---|---|
-| Dashboard, periods and selectors | Partial: per-month summary and three dashboard sections; full selectors, analysis controls, evidence and exports missing. |
+| Dashboard, periods and selectors | Partial: per-month summary and three dashboard sections; month/platform filters, manual all-platform analysis and XLSX export exist; full scope-aware run controls and evidence remain. |
 | NIK/credit-grade and quality comparisons | Partial: borrower KOL flags on Dashboard; separate web comparison, credit-grade behavior, detail and exports missing. |
 | Loan list, detail, create, edit, delete | Partial: list, search, pagination and basic create/edit/delete exist with analysis invalidation; full fields, detail and baseline reconciliation remain missing. |
 | Submission upload, status, preview, validation, issues, commit, delete | Partial: local discovery/review/commit only; session history and deletion exist; job status, versioning and detailed issues are missing. |
@@ -53,7 +53,7 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 | 05 | Partial: synthetic test covers DPD 90/91, missing KOL and negative amounts; Zero denominator is tested; complete KOL 1–5 coverage remains. |
 | 06 | Partial: lender aggregation exists; unknown-lender/KOL and full export not verified; full web export parity remains missing. |
 | 07–09 | Partial: synthetic tests cover strict thresholds, within/across KOL and unmatched identity count; full identity/coverage golden cases remain. |
-| 10 | Partial: queries scope a month; platform selection, run scope and stale results missing. |
+| 10 | Partial: dashboard and XLSX filter selected platforms within a month; stored runs still use all platforms and stale-result handling is incomplete. |
 | 11 | Not run: process termination during commit/analysis and restart. |
 | 12 | Not run: web versus desktop golden-data reconciliation. |
 | 13 | Partial: XLSX sheets split at Excel row limit; exceeding that limit has not been tested. |
