@@ -35,7 +35,7 @@
     busy = true
     serviceError = ''
     try {
-      const result = await api<{ reused: boolean }>('/analysis-runs', { method: 'POST', body: JSON.stringify({ reporting_period: `${dashboardMonth}-01` }) })
+      const result = await api<{ reused: boolean }>('/analysis-runs', { method: 'POST', body: JSON.stringify({ reporting_period: `${dashboardMonth}-01`, platforms: selectedPlatforms }) })
       await refreshDashboard()
       statusMessage = result.reused ? 'Hasil analisis yang sama digunakan kembali.' : 'Analisis selesai.'
     } catch (error) { serviceError = error instanceof Error ? error.message : 'Analisis gagal.' }
@@ -97,7 +97,7 @@
         scopeSelection.length ? api<Summary>(`/dashboard/summary?${period}${scope}`) : Promise.resolve(all),
         api<{ items: Lender[] }>(`/dashboard/lender-kol-distribution?${period}${scope}`),
         loadBorrowers(month, scopeSelection, offset, search, criterion),
-        api<{ items: { status: string; completed_at: string | null }[] }>(`/analysis-runs?${period}`),
+        api<{ items: { status: string; completed_at: string | null }[] }>(`/analysis-runs?${period}${scope}`),
       ])
       if (request !== dashboardRequest) return
       availablePlatforms = all.platforms.map(item => item.platform_name)
@@ -340,7 +340,7 @@
 
     <section class="dashboard-scope"><label for="sharepoint-url">URL folder SharePoint / OneDrive publik (Anyone)</label><div class="actions"><input id="sharepoint-url" type="url" bind:value={sharepointUrl} placeholder="https://…sharepoint.com/…" /><button class="primary" onclick={discoverSharePoint} disabled={busy || !sharepointUrl.trim()}>Ambil file</button></div></section>
 
-    <section class="dashboard-scope"><div><span class="eyebrow">PERIODE LAPORAN</span><label class="month-label"><input type="month" bind:value={dashboardMonth} onchange={changeDashboardMonth} /> <span>· tiap bulan dihitung terpisah</span></label><small>{latestRun?.completed_at ? `Analisis terakhir (semua platform): ${new Date(latestRun.completed_at).toLocaleString('id-ID')}` : 'Belum ada analisis selesai untuk periode ini'}</small></div><div class="actions"><button class="secondary" onclick={startAnalysis} disabled={busy || !serviceReady}>Analisis semua platform</button><button class="secondary" onclick={exportDashboard} disabled={busy || !serviceReady}>Ekspor dashboard XLSX</button></div></section>
+    <section class="dashboard-scope"><div><span class="eyebrow">PERIODE LAPORAN</span><label class="month-label"><input type="month" bind:value={dashboardMonth} onchange={changeDashboardMonth} /> <span>· tiap bulan dihitung terpisah</span></label><small>{latestRun?.completed_at ? `Analisis terakhir untuk cakupan terpilih: ${new Date(latestRun.completed_at).toLocaleString('id-ID')}` : 'Belum ada analisis untuk cakupan terpilih'}</small></div><div class="actions"><button class="secondary" onclick={startAnalysis} disabled={busy || !serviceReady}>Jalankan analisis</button><button class="secondary" onclick={exportDashboard} disabled={busy || !serviceReady}>Ekspor dashboard XLSX</button></div></section>
     <section class="analysis-section"><div class="section-heading"><div><h2>Platform dalam tampilan dan ekspor</h2><p>Tanpa pilihan, semua platform ditampilkan. Pilih satu atau beberapa platform untuk membatasi hasil.</p></div><button class="secondary" onclick={() => { selectedPlatforms = []; borrowerOffset = 0; refreshDashboard() }}>Pilih semua</button></div><div class="borrower-filters"><select multiple bind:value={selectedPlatforms} onchange={() => { borrowerOffset = 0; refreshDashboard() }} aria-label="Pilih platform">{#each availablePlatforms as platform}<option value={platform}>{platform}</option>{/each}</select></div></section>
     {#if dashboard?.platforms.length}
       <section class="metric-grid">{#each dashboard.platforms as platform (platform.platform_name)}

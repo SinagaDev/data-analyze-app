@@ -8,7 +8,7 @@ Audit: 5 December 2026. Scope: desktop PRD D1–D17 in `PRD.md` and the current 
 |---|---|---|
 | D1–D3 objective, stack and scope | Partial | Tauri, Svelte, Python sidecar and session DuckDB exist. The application has no login or scheduled Monitoring, as specified. Web parity remains incomplete. |
 | D4 lifecycle and protection | Partial | Instance lock, per-user storage, loopback, token, host/origin checks and child handshake exist. A close warning exists; startup recovery, full job shutdown, orphan recovery, disk-space checks and native security/lifecycle tests remain. |
-| D5 workflow | Partial | File/folder discovery, review, commit and summary exist. Dashboard XLSX export exists; sheet/mapping controls, batch defaults, progress, job queue, selected-platform runs and full evidence remain incomplete. Manual analysis and latest completion time are available. |
+| D5 workflow | Partial | File/folder discovery, review, commit and summary exist. Dashboard XLSX export exists; sheet/mapping controls, batch defaults, progress, job queue, full job handling and evidence remain incomplete. Manual analysis, selected-platform scope and latest completion time are available. |
 | D6.1 discovery and versions | Partial | Recursive local scanning, skip statuses, hints and content hashes exist. Stable source identity throughout review, comprehensive duplicate/version handling, explicit replacement and logical parts remain. |
 | D6.1a SharePoint | Partial | Public SharePoint folder/file links can stage supported files. Live Anyone link, offline handling, incomplete downloads, per-file errors, link forms and nested-folder parity need verification; private links are excluded. |
 | D6.2 parsing and validation | Partial | Basic CSV/XLSX, required headers, row review and atomic per-file commits exist. Sheet selection, full column mapping, configurable encoding/locale, issue accounting, write-off import, versions and detailed validation reports remain. |
@@ -32,7 +32,7 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 
 | Existing surface/API group | Desktop status |
 |---|---|
-| Dashboard, periods and selectors | Partial: per-month summary and three dashboard sections; month/platform filters, manual all-platform analysis and XLSX export exist; full scope-aware run controls and evidence remain. |
+| Dashboard, periods and selectors | Partial: per-month summary and three dashboard sections; month/platform filters, scope-aware manual analysis and XLSX export exist; full run controls and evidence remain. |
 | NIK/credit-grade and quality comparisons | Partial: borrower KOL flags on Dashboard; separate web comparison, credit-grade behavior, detail and exports missing. |
 | Loan list, detail, create, edit, delete | Partial: list, search, pagination and basic create/edit/delete exist with analysis invalidation; full fields, detail and baseline reconciliation remain missing. |
 | Submission upload, status, preview, validation, issues, commit, delete | Partial: local discovery/review/commit only; session history and deletion exist; job status, versioning and detailed issues are missing. |
@@ -53,7 +53,7 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 | 05 | Partial: synthetic test covers DPD 90/91, missing KOL and negative amounts; Zero denominator is tested; complete KOL 1–5 coverage remains. |
 | 06 | Partial: lender aggregation exists; unknown-lender/KOL and full export not verified; full web export parity remains missing. |
 | 07–09 | Partial: synthetic tests cover strict thresholds, within/across KOL and unmatched identity count; full identity/coverage golden cases remain. |
-| 10 | Partial: dashboard and XLSX filter selected platforms within a month; stored runs still use all platforms and stale-result handling is incomplete. |
+| 10 | Partial: dashboard, stored analysis and XLSX filter selected platforms within a month; exact submission evidence and stale-result handling remain incomplete. |
 | 11 | Not run: process termination during commit/analysis and restart. |
 | 12 | Not run: web versus desktop golden-data reconciliation. |
 | 13 | Partial: XLSX sheets split at Excel row limit; exceeding that limit has not been tested. |

@@ -273,6 +273,20 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertTrue(result['reused'])
         self.assertEqual(main.analysis_history(date(2026, 10, 1))['items'][0]['status'], 'completed')
 
+    def test_analysis_history_and_reuse_are_separate_for_platform_scope(self):
+        first = self.create_csv('first.csv', [['Lender A', '1234560101900001', '100', '1', '0']])
+        second = self.create_csv('second.csv', [['Lender B', '1234560101900001', '200', '3', '91']])
+        self.assertEqual(self.commit(first, 'A')['committed'], 1)
+        self.assertEqual(self.commit(second, 'B')['committed'], 1)
+        result = main.start_analysis(main.AnalysisRequest(reporting_period='2026-10-01', platforms=['A']))
+        self.assertFalse(result['reused'])
+        self.assertTrue(main.start_analysis(main.AnalysisRequest(reporting_period='2026-10-01', platforms=['A']))['reused'])
+        history = main.analysis_history(date(2026, 10, 1), '["A"]')['items']
+        self.assertEqual(history[0]['run_id'], result['run_id'])
+        with main.database_connection() as db:
+            summary = json.loads(db.execute('SELECT summary_json FROM analysis_runs WHERE run_id=?', [result['run_id']]).fetchone()[0])
+        self.assertEqual([p['platform_name'] for p in summary], ['A'])
+
     def test_platform_scope_applies_to_all_analyses_and_export(self):
         from uuid import uuid4
         from json import dumps

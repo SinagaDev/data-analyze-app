@@ -109,7 +109,7 @@ def initialize_session() -> None:
             );
             CREATE TABLE analysis_runs (
                 run_id UUID PRIMARY KEY, reporting_period DATE NOT NULL, status VARCHAR NOT NULL,
-                input_fingerprint VARCHAR NOT NULL, summary_json JSON, started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                input_fingerprint VARCHAR NOT NULL, platforms_json VARCHAR NOT NULL DEFAULT '[]', summary_json JSON, started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 completed_at TIMESTAMP
             );
             CREATE TABLE audit_events (
@@ -305,6 +305,7 @@ class SharePointRequest(BaseModel):
 
 class AnalysisRequest(BaseModel):
     reporting_period: date
+    platforms: list[str] = Field(default_factory=list, max_length=1000)
 
     @field_validator('reporting_period')
     @classmethod
@@ -841,21 +842,24 @@ def imports_commit(payload: CommitRequest):
             "analysis_periods": [period.isoformat() for period in sorted(affected_periods)]}
 
 
-def run_analysis(reporting_period: date) -> dict[str, Any]:
+def run_analysis(reporting_period: date, platforms: list[str] | None = None) -> dict[str, Any]:
+    names = sorted(set(selected_platforms(json.dumps(platforms or []))))
+    platforms_json = json.dumps(names, ensure_ascii=False, separators=(',', ':'))
     with DB_LOCK, database_connection() as db:
-        input_fingerprint = db.execute("""SELECT md5(string_agg(sha256, '|' ORDER BY platform_name, sha256))
-            FROM submissions WHERE reporting_period = ? AND status = 'committed'""", [reporting_period]).fetchone()[0] or hashlib.sha256(b"").hexdigest()
-        existing = db.execute("SELECT run_id, summary_json FROM analysis_runs WHERE reporting_period=? AND input_fingerprint=? AND status='completed'", [reporting_period, input_fingerprint]).fetchone()
+        input_fingerprint = db.execute("""SELECT md5(string_agg(platform_name || ':' || sha256, '|' ORDER BY platform_name, sha256))
+            FROM submissions WHERE reporting_period = ? AND status = 'committed'
+            AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))""", [reporting_period, bool(names), names]).fetchone()[0] or hashlib.sha256(b"").hexdigest()
+        existing = db.execute("SELECT run_id, summary_json FROM analysis_runs WHERE reporting_period=? AND platforms_json=? AND input_fingerprint=? AND status='completed'", [reporting_period, platforms_json, input_fingerprint]).fetchone()
         if existing:
             return {"run_id": str(existing[0]), "reused": True}
         run_id = str(uuid.uuid4())
-        db.execute("INSERT INTO analysis_runs(run_id, reporting_period, status, input_fingerprint) VALUES (?, ?, 'running', ?)",
-                   [run_id, reporting_period, input_fingerprint])
+        db.execute("INSERT INTO analysis_runs(run_id, reporting_period, status, input_fingerprint, platforms_json) VALUES (?, ?, 'running', ?, ?)",
+                   [run_id, reporting_period, input_fingerprint, platforms_json])
         rows = db.execute("""SELECT platform_name, count(*), sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0),
             sum(CASE WHEN days_past_due > 90 THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0),
             sum(CASE WHEN quality_code IN (3,4,5) THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0),
             sum(CASE WHEN quality_code IN (1,2,3,4,5) THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0)
-            FROM loans WHERE reporting_period=? GROUP BY platform_name""", [reporting_period]).fetchall()
+            FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) GROUP BY platform_name""", [reporting_period, bool(names), names]).fetchall()
         summary = [{"platform_name": name, "loan_rows": count, "outstanding_amount": str(total) if total is not None else None,
                     "twp90_amount": str(twp) if twp is not None else None, "npf_gross_amount": str(npf) if npf is not None else None,
                     "valid_kol_outstanding": str(valid) if valid is not None else None} for name, count, total, twp, npf, valid in rows]
@@ -868,17 +872,20 @@ def run_analysis(reporting_period: date) -> dict[str, Any]:
 
 @app.post("/api/v1/analysis-runs")
 def start_analysis(payload: AnalysisRequest):
+    names = selected_platforms(json.dumps(payload.platforms))
     with DB_LOCK, database_connection() as db:
-        if not db.execute("SELECT count(*) FROM submissions WHERE reporting_period=?", [payload.reporting_period]).fetchone()[0]:
-            raise HTTPException(400, "Belum ada submission untuk periode ini.")
-    return run_analysis(payload.reporting_period)
+        if not db.execute("SELECT count(*) FROM submissions WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))", [payload.reporting_period, bool(names), names]).fetchone()[0]:
+            raise HTTPException(400, "Belum ada submission untuk periode dan platform ini.")
+    return run_analysis(payload.reporting_period, names)
 
 
 @app.get("/api/v1/analysis-runs")
-def analysis_history(reporting_period: date):
+def analysis_history(reporting_period: date, platforms_json: str = ""):
+    names = sorted(set(selected_platforms(platforms_json)))
+    scope = json.dumps(names, ensure_ascii=False, separators=(',', ':'))
     with DB_LOCK, database_connection() as db:
         rows = db.execute("""SELECT run_id, status, started_at, completed_at FROM analysis_runs
-                             WHERE reporting_period=? ORDER BY started_at DESC LIMIT 20""", [reporting_period]).fetchall()
+                             WHERE reporting_period=? AND platforms_json=? ORDER BY started_at DESC LIMIT 20""", [reporting_period, scope]).fetchall()
     return {"items": [{"run_id": str(row[0]), "status": row[1],
                         "started_at": row[2].isoformat() + 'Z' if row[2] else None,
                         "completed_at": row[3].isoformat() + 'Z' if row[3] else None} for row in rows]}
