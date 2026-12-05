@@ -370,6 +370,31 @@ class DesktopCoreTests(unittest.TestCase):
                 self.assertEqual(client.get('/api/v1/session/status', headers={'X-Session-Token': 'synthetic-token', 'Origin': 'tauri://localhost'}).status_code, 200)
                 self.assertEqual(client.get('/api/v1/health', headers={'Host': 'untrusted.example'}).status_code, 400)
 
+    def test_import_cancellation_rolls_back_current_file(self):
+        import threading
+        path = self.create_csv('cancel.csv', [['Lender', '1234560101900001', '100', '1', '0']])
+        request = main.CommitRequest(files=[{'path': str(path), 'platform_name': 'A', 'reporting_period': '2026-10-01', 'expected_sha256': main.safe_candidate(str(path))['sha256']}])
+        cancel = threading.Event()
+        result = main._commit_import(request, cancel, lambda *_: cancel.set())
+        self.assertEqual((result['committed'], result['cancelled']), (0, 1))
+        with main.database_connection() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM loans').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT count(*) FROM submissions').fetchone()[0], 0)
+        self.assertEqual(list(main.STAGING_DIR.iterdir()), [])
+
+    def test_background_import_job_reports_completion(self):
+        import time
+        from uuid import UUID
+        path = self.create_csv('job.csv', [['Lender', '1234560101900001', '100', '1', '0']])
+        request = main.CommitRequest(files=[{'path': str(path), 'platform_name': 'A', 'reporting_period': '2026-10-01', 'expected_sha256': main.safe_candidate(str(path))['sha256']}])
+        job_id = UUID(main.start_import_job(request)['job_id'])
+        for _ in range(200):
+            job = main.import_job_status(job_id)
+            if job['status'] in {'completed', 'failed', 'cancelled'}: break
+            time.sleep(0.01)
+        self.assertEqual(job['status'], 'completed')
+        self.assertEqual(job['result']['committed'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

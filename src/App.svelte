@@ -10,6 +10,9 @@
   let reviewOpen = false
   let reviewRows: { path: string; file_name: string; valid: boolean; source_rows: number; accepted_rows: number; warnings: { row: number; field: string; reason: string }[]; errors: string[] }[] = []
   let busy = false
+  let importJobId: string | null = null
+  let importProgress = ''
+  let cancelRequested = false
   let hasSessionData = false
   let statusMessage = ''
   let selected = new Set<string>()
@@ -349,13 +352,26 @@
     busy = true
     serviceError = ''
     try {
-      const result = await api<{ committed: number; failed: number; items: { file_name: string; status: string; message?: string; rows?: number }[] }>('/imports/commit', {
+      const started = await api<{ job_id: string }>('/jobs/import', {
         method: 'POST', body: JSON.stringify({ files: files.map(item => ({
           path: item.path, expected_sha256: item.sha256, platform_name: item.platform_name?.trim(), reporting_period: `${item.reporting_period}-01`,
         })) }),
       })
+      importJobId = started.job_id
+      hasSessionData = true
+      cancelRequested = false
+      reviewOpen = false
+      type ImportResult = { committed: number; failed: number; cancelled: number; items: { file_name: string; status: string; message?: string; rows?: number }[] }
+      let result: ImportResult
+      while (true) {
+        const job = await api<{ status: string; completed: number; total: number; current_file: string | null; error: string | null; result: ImportResult | null }>(`/jobs/${started.job_id}`)
+        importProgress = `${job.status === 'queued' ? 'Menunggu giliran' : cancelRequested ? 'Membatalkan' : 'Mengimpor'} · ${job.completed}/${job.total} file${job.current_file ? ` · ${job.current_file}` : ''}`
+        if (job.status === 'failed') throw new Error(job.error ?? 'Job impor gagal.')
+        if ((job.status === 'completed' || job.status === 'cancelled') && job.result) { result = job.result; break }
+        await new Promise(resolve => setTimeout(resolve, 500))
+      }
       if (result.committed) { hasSessionData = true; comparison = null }
-      statusMessage = `${result.committed} file tersimpan · ${result.failed} gagal. ${result.items.filter(item => item.status === 'committed').map(item => `${item.file_name}: ${item.rows} baris`).join(' · ')}`
+      statusMessage = `${result.committed} file tersimpan · ${result.failed} gagal · ${result.cancelled} dibatalkan. ${result.items.filter(item => item.status === 'committed').map(item => `${item.file_name}: ${item.rows} baris`).join(' · ')}`
       const committedPaths = new Set(files.filter((_, index) => result.items[index]?.status === 'committed').map(item => item.path))
       candidates = candidates.filter(item => !committedPaths.has(item.path))
       selected = new Set(candidates.filter(item => item.status === 'ready').map(item => item.path))
@@ -364,7 +380,13 @@
       await refreshDashboard()
     } catch (error) {
       serviceError = error instanceof Error ? error.message : 'Impor gagal.'
-    } finally { busy = false }
+    } finally { busy = false; importJobId = null; importProgress = ''; cancelRequested = false }
+  }
+
+  async function cancelImport() {
+    if (!importJobId || cancelRequested) return
+    try { await api(`/jobs/${importJobId}/cancel`, { method: 'POST' }); cancelRequested = true }
+    catch (error) { serviceError = error instanceof Error ? error.message : 'Pembatalan gagal.' }
   }
 </script>
 
@@ -386,6 +408,7 @@
     <header><div><div class="eyebrow">NOMINATIF ANALYST / DESKTOP</div><h1>{view === "dashboard" ? "Dashboard" : view === "loans" ? "Data pinjaman" : "Submission"}</h1></div><div class="period">Sesi analisis lokal <span>·</span> Data dibersihkan saat aplikasi dibuka kembali</div></header>
     {#if serviceError}<div class="alert">{serviceError}</div>{/if}
     {#if statusMessage}<div class="notice">{statusMessage}</div>{/if}
+    {#if importJobId}<div class="notice">{importProgress || 'Menyiapkan impor…'} <button class="secondary" onclick={cancelImport} disabled={cancelRequested}>{cancelRequested ? 'Membatalkan…' : 'Batalkan impor'}</button></div>{/if}
 
     {#if view === "dashboard"}
     <section class="intro"><div><div class="eyebrow">SESI BARU</div><h2>Mulai dengan file laporan</h2><p>Pilih beberapa file nominatif sekaligus atau periksa satu folder beserta subfoldernya. File sumber tidak diubah.</p></div><div class="actions"><button class="secondary" onclick={() => discover('files')} disabled={busy}>Pilih file</button><button class="primary" onclick={() => discover('folder')} disabled={busy}>{busy ? 'Memindai…' : 'Pilih folder'}</button></div></section>

@@ -15,6 +15,7 @@ import sys
 import threading
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 from contextlib import asynccontextmanager
 from datetime import date
@@ -38,6 +39,9 @@ INSTANCE_ID = secrets.token_urlsafe(18)
 MATCH_KEY = secrets.token_bytes(32)
 SESSION_INITIALIZED = False
 DB_LOCK = threading.RLock()
+JOB_LOCK = threading.RLock()
+JOBS: dict[str, dict[str, Any]] = {}
+JOB_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nominatif-import")
 MAX_FILE_BYTES = 500 * 1024 * 1024
 SUPPORTED = {".csv", ".xlsx"}
 TEMP_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
@@ -352,6 +356,10 @@ class CommitFile(CandidateMetadata):
 
 class CommitRequest(BaseModel):
     files: list[CommitFile] = Field(min_length=1, max_length=2000)
+
+
+class ImportCancelled(Exception):
+    pass
 
 
 @asynccontextmanager
@@ -756,10 +764,19 @@ def borrower_identity_hash(identity: str | None, birth_date: str | None) -> tupl
 
 @app.post("/api/v1/imports/commit")
 def imports_commit(payload: CommitRequest):
+    return _commit_import(payload)
+
+
+def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None, progress=None):
     results = []
     affected_periods: set[date] = set()
     batch_hashes: set[str] = set()
-    for meta in payload.files:
+    for index, meta in enumerate(payload.files):
+        if cancel and cancel.is_set():
+            results.extend({"file_name": Path(item.path).name, "status": "cancelled", "message": "Dibatalkan"} for item in payload.files[index:])
+            break
+        if progress:
+            progress(index, len(payload.files), Path(meta.path).name)
         item = safe_candidate(meta.path)
         if item["status"] != "ready":
             results.append({"file_name": Path(meta.path).name, "status": "failed", "message": item["message"]})
@@ -794,6 +811,8 @@ def imports_commit(payload: CommitRequest):
                             def write_row(row):
                                 csv_writer.writerow([null_marker if value is None else value for value in row])
                             for row_no, values in rows:
+                                if cancel and row_no % 1000 == 0 and cancel.is_set():
+                                    raise ImportCancelled()
                                 if not any(str(value).strip() for value in values if value is not None):
                                     continue
                                 source_rows += 1
@@ -825,6 +844,8 @@ def imports_commit(payload: CommitRequest):
                         [submission_id, file_id, meta.reporting_period, meta.platform_name.strip(), digest, source_rows, count])
                     db.execute("INSERT INTO audit_events VALUES (?, 'import_committed', ?, current_timestamp)",
                         [str(uuid.uuid4()), json.dumps({"file_name": source.name, "rows": count, "period": meta.reporting_period.isoformat()})])
+                    if cancel and cancel.is_set():
+                        raise ImportCancelled()
                     db.execute("COMMIT")
                 except Exception:
                     db.execute("ROLLBACK")
@@ -832,6 +853,8 @@ def imports_commit(payload: CommitRequest):
             results.append({"file_name": source.name, "status": "committed", "rows": count, "submission_id": submission_id})
             batch_hashes.add(digest)
             affected_periods.add(meta.reporting_period.replace(day=1))
+        except ImportCancelled:
+            results.append({"file_name": source.name, "status": "cancelled", "message": "Dibatalkan; file tidak disimpan."})
         except Exception as exc:
             message = "Data tidak dapat disimpan. Periksa format dan rentang nilai pada file." if isinstance(exc, duckdb.Error) else str(exc)[:300]
             results.append({"file_name": source.name, "status": "failed", "message": message})
@@ -839,7 +862,54 @@ def imports_commit(payload: CommitRequest):
         run_analysis(period)
     return {"items": results, "committed": sum(item["status"] == "committed" for item in results),
             "failed": sum(item["status"] == "failed" for item in results),
+            "cancelled": sum(item["status"] == "cancelled" for item in results),
             "analysis_periods": [period.isoformat() for period in sorted(affected_periods)]}
+
+
+@app.post("/api/v1/jobs/import")
+def start_import_job(payload: CommitRequest):
+    job_id = str(uuid.uuid4())
+    cancel = threading.Event()
+    with JOB_LOCK:
+        JOBS[job_id] = {"status": "queued", "completed": 0, "total": len(payload.files), "current_file": None,
+                        "result": None, "error": None, "cancel_event": cancel}
+
+    def update_progress(completed, total, name):
+        with JOB_LOCK:
+            JOBS[job_id].update(status="running", completed=completed, total=total, current_file=name)
+
+    def worker():
+        try:
+            result = _commit_import(payload, cancel, update_progress)
+            with JOB_LOCK:
+                JOBS[job_id].update(status="cancelled" if result['cancelled'] else "completed", result=result,
+                                    completed=len(payload.files), current_file=None)
+        except Exception:
+            with JOB_LOCK:
+                JOBS[job_id].update(status="failed", error="Impor atau analisis gagal. Periksa data sesi sebelum mencoba kembali.", current_file=None)
+
+    JOB_EXECUTOR.submit(worker)
+    return {"job_id": job_id}
+
+
+@app.get("/api/v1/jobs/{job_id}")
+def import_job_status(job_id: uuid.UUID):
+    with JOB_LOCK:
+        job = JOBS.get(str(job_id))
+        if job is None:
+            raise HTTPException(404, "Job tidak ditemukan.")
+        return {key: value for key, value in job.items() if key != "cancel_event"}
+
+
+@app.post("/api/v1/jobs/{job_id}/cancel")
+def cancel_import_job(job_id: uuid.UUID):
+    with JOB_LOCK:
+        job = JOBS.get(str(job_id))
+        if job is None:
+            raise HTTPException(404, "Job tidak ditemukan.")
+        if job["status"] in {'queued', 'running'}:
+            job['cancel_event'].set()
+        return {"status": job["status"]}
 
 
 def run_analysis(reporting_period: date, platforms: list[str] | None = None) -> dict[str, Any]:
