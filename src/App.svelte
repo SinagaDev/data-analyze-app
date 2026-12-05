@@ -90,16 +90,16 @@
     finally { busy = false }
   }
 
-  async function exportDashboard() {
+  async function exportDashboard(format: 'xlsx' | 'csv') {
     try {
-      const path = await selectExportDestination(dashboardMonth)
+      const path = await selectExportDestination(dashboardMonth, format)
       if (!path) return
       busy = true
       serviceError = ''
-      const result = await api<{ loan_rows: number; borrower_rows: number }>('/exports/dashboard', {
+      const result = await api<{ loan_rows: number; borrower_rows?: number }>(format === 'xlsx' ? '/exports/dashboard' : '/exports/loans-csv', {
         method: 'POST', body: JSON.stringify({ path, reporting_period: `${dashboardMonth}-01`, platforms: selectedPlatforms }),
       })
-      statusMessage = `Ekspor selesai: ${result.loan_rows.toLocaleString('id-ID')} pinjaman dan ${result.borrower_rows.toLocaleString('id-ID')} borrower.`
+      statusMessage = `Ekspor selesai: ${result.loan_rows.toLocaleString('id-ID')} pinjaman${result.borrower_rows == null ? '' : ` dan ${result.borrower_rows.toLocaleString('id-ID')} borrower`}.`
     } catch (error) {
       serviceError = error instanceof Error ? error.message : 'Ekspor gagal.'
     } finally { busy = false }
@@ -392,7 +392,7 @@
 
     <section class="dashboard-scope"><label for="sharepoint-url">URL folder SharePoint / OneDrive publik (Anyone)</label><div class="actions"><input id="sharepoint-url" type="url" bind:value={sharepointUrl} placeholder="https://…sharepoint.com/…" /><button class="primary" onclick={discoverSharePoint} disabled={busy || !sharepointUrl.trim()}>Ambil file</button></div></section>
 
-    <section class="dashboard-scope"><div><span class="eyebrow">PERIODE LAPORAN</span><label class="month-label"><input type="month" bind:value={dashboardMonth} onchange={changeDashboardMonth} /> <span>· tiap bulan dihitung terpisah</span></label><small>{latestRun?.completed_at ? `Analisis terakhir untuk cakupan terpilih: ${new Date(latestRun.completed_at).toLocaleString('id-ID')}` : 'Belum ada analisis untuk cakupan terpilih'}</small></div><div class="actions"><button class="secondary" onclick={startAnalysis} disabled={busy || !serviceReady}>Jalankan analisis</button><button class="secondary" onclick={exportDashboard} disabled={busy || !serviceReady}>Ekspor dashboard XLSX</button></div></section>
+    <section class="dashboard-scope"><div><span class="eyebrow">PERIODE LAPORAN</span><label class="month-label"><input type="month" bind:value={dashboardMonth} onchange={changeDashboardMonth} /> <span>· tiap bulan dihitung terpisah</span></label><small>{latestRun?.completed_at ? `Analisis terakhir untuk cakupan terpilih: ${new Date(latestRun.completed_at).toLocaleString('id-ID')}` : 'Belum ada analisis untuk cakupan terpilih'}</small></div><div class="actions"><button class="secondary" onclick={startAnalysis} disabled={busy || !serviceReady}>Jalankan analisis</button><button class="secondary" onclick={() => exportDashboard('xlsx')} disabled={busy || !serviceReady}>Ekspor XLSX</button><button class="secondary" onclick={() => exportDashboard('csv')} disabled={busy || !serviceReady}>Ekspor pinjaman CSV</button></div></section>
     <section class="analysis-section"><div class="section-heading"><div><h2>Platform dalam tampilan dan ekspor</h2><p>Tanpa pilihan, semua platform ditampilkan. Pilih satu atau beberapa platform untuk membatasi hasil.</p></div><button class="secondary" onclick={() => { selectedPlatforms = []; comparison = null; borrowerOffset = 0; refreshDashboard() }}>Pilih semua</button></div><div class="borrower-filters"><select multiple bind:value={selectedPlatforms} onchange={() => { comparison = null; borrowerOffset = 0; refreshDashboard() }} aria-label="Pilih platform">{#each availablePlatforms as platform}<option value={platform}>{platform}</option>{/each}</select></div></section>
     {#if dashboard?.platforms.length}
       <section class="metric-grid">{#each dashboard.platforms as platform (platform.platform_name)}

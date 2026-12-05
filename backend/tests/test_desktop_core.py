@@ -339,6 +339,27 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertEqual(others['borrower_count'], 1)
         self.assertEqual(others['loan_count'], 50)
 
+    def test_csv_export_scopes_rows_and_protects_source(self):
+        from uuid import uuid4
+        first = self.create_csv('first.csv', [['=formula', '1234560101900001', '100', '1', '0']])
+        second = self.create_csv('second.csv', [['Lender', '1234560101900001', '200', '3', '91']])
+        self.commit(first, 'A')
+        self.commit(second, 'B')
+        target = self.root.parent / f'{uuid4()}.csv'
+        try:
+            result = main.export_loans_csv(main.ExportRequest(path=str(target), reporting_period='2026-10-01', platforms=['A']))
+            self.assertEqual(result['loan_rows'], 1)
+            with target.open(encoding='utf-8-sig', newline='') as handle:
+                rows = list(csv.reader(handle))
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[1][0], 'A')
+            self.assertEqual(rows[1][1], "'=formula")
+            self.assertNotIn('1234560101900001', str(rows))
+            with self.assertRaises(HTTPException):
+                main.export_loans_csv(main.ExportRequest(path=str(first), reporting_period='2026-10-01'))
+        finally:
+            target.unlink(missing_ok=True)
+
 
 if __name__ == '__main__':
     unittest.main()

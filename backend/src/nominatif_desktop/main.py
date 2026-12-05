@@ -1239,6 +1239,46 @@ def export_dashboard(payload: ExportRequest):
             temporary.unlink(missing_ok=True)
 
 
+@app.post("/api/v1/exports/loans-csv")
+def export_loans_csv(payload: ExportRequest):
+    if payload.reporting_period.day != 1:
+        raise HTTPException(400, "Periode harus dimulai pada tanggal pertama bulan.")
+    names = selected_platforms(json.dumps(payload.platforms))
+    destination = Path(payload.path).expanduser().resolve()
+    if destination.suffix.lower() != '.csv' or not destination.parent.is_dir() or destination.is_relative_to(DATA_DIR.resolve()):
+        raise HTTPException(400, "Pilih file CSV di luar direktori data sesi aplikasi.")
+    temporary = None
+    try:
+        with DB_LOCK, database_connection() as db:
+            if any(Path(row[0]).expanduser().resolve() == destination for row in db.execute('SELECT source_path FROM source_files').fetchall()):
+                raise HTTPException(400, "File sumber tidak boleh ditimpa oleh ekspor.")
+            cursor = db.execute("""SELECT platform_name, lender_name, borrower_name, borrower_ref, loan_id, contract_no,
+                credit_grade, days_past_due, outstanding_amount, quality_code, source_file, source_row_no, reporting_period
+                FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
+                ORDER BY platform_name, submission_id, source_row_no""", [payload.reporting_period, bool(names), names])
+            count = 0
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8-sig', newline='', dir=destination.parent, suffix='.csv', delete=False) as temp:
+                temporary = Path(temp.name)
+                writer = csv.writer(temp)
+                writer.writerow(['Platform', 'Lender', 'Borrower', 'Identitas tersamarkan', 'ID pinjaman', 'Kontrak', 'Credit grade', 'DPD', 'Outstanding', 'KOL', 'File sumber', 'Baris sumber', 'Periode'])
+                while batch := cursor.fetchmany(5000):
+                    for row in batch:
+                        writer.writerow(["'" + value if isinstance(value, str) and value.lstrip().startswith(('=', '+', '-', '@', '\t', '\r', '\n')) else value for value in row])
+                        count += 1
+            os.replace(temporary, destination)
+            temporary = None
+            db.execute("INSERT INTO audit_events VALUES (?, 'export_completed', ?, current_timestamp)",
+                       [str(uuid.uuid4()), json.dumps({'period': payload.reporting_period.isoformat(), 'loan_rows': count, 'format': 'csv'})])
+        return {'status': 'complete', 'loan_rows': count}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(500, "Ekspor gagal. Periksa izin dan ruang penyimpanan tujuan.") from exc
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def run() -> None:
     initialize_session()
     port = int(os.environ.get("NOMINATIF_PORT", "0"))

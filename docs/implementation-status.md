@@ -19,7 +19,7 @@ Audit: 5 December 2026. Scope: desktop PRD D1–D17 in `PRD.md` and the current 
 | D9 web parity | Not complete | See surface inventory below. Desktop has basic loan create/edit/delete, submission history/deletion and dashboard XLSX export, but complete loan fields and validation, settings, scenario/finding workflows, comparisons and all exports do not yet match the web. No owner-approved deferrals. |
 | D10 jobs | Not complete | Commit and analysis run synchronously; job state machine, progress, cancellation, retries, coalescing, stale results and interruption handling are missing. |
 | D11 accessibility and UX | Partial | Initial dashboard and import UI exist. Inactive navigation is disabled. Keyboard/screen-reader and display scaling validation, progress, retry and detailed states remain. |
-| D12 export, privacy and network | Not complete | Dashboard XLSX export, formula escaping, masked identity, export audit and a close warning are implemented; CSV, full parity, native close-flow and large export verification remain. Local/offline architecture requires security testing. |
+| D12 export, privacy and network | Not complete | Dashboard XLSX export, formula escaping, masked identity, export audit and a close warning are implemented; loan CSV export is also present; full export parity, native close-flow and large export verification remain. Local/offline architecture requires security testing. |
 | D13 performance | Not complete | Local synthetic benchmark below is preliminary. No Windows, 1m-row, 500 MB, XLSX, memory, disk, export or clean-machine measurement. |
 | D14 acceptance | Not complete | See acceptance matrix below; no full AC has been signed off. |
 | D15 release | Partial | v0.1.3 prerelease has platform installers. Builds are unsigned and macOS is not notarized; clean-machine installs and release gate remain unverified. Source changes after that release are not in those installers. |
@@ -39,7 +39,7 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 | Operators and settings | Missing. |
 | Analysis runs, coverage, findings and scenario catalog | Partial: monthly analysis can be started manually and its latest history displayed; full web run history, findings and scenario catalog remain missing. |
 | Resume and month comparisons | Partial: a dashboard comparison shows monthly TWP/NPF positions; full web resume and comparison parity remain missing. |
-| CSV/XLSX exports and evidence | Partial: dashboard XLSX includes summary, lender, borrower and loan sheets; CSV and full web export/evidence parity remain missing. |
+| CSV/XLSX exports and evidence | Partial: dashboard XLSX includes summary, lender, borrower and loan sheets; loan CSV export also exists; full web export/evidence parity remains missing. |
 | Monitoring, scheduled sources and login | Intentionally excluded by D3; manual public SharePoint import is partial. |
 
 ## Acceptance matrix

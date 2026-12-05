@@ -33,8 +33,8 @@ export async function selectImportSource(kind: 'files' | 'folder') {
   return Array.isArray(selected) ? selected : [selected]
 }
 
-export async function selectExportDestination(month: string) {
-  return save({ defaultPath: `nominatif-${month}.xlsx`, filters: [{ name: 'Excel', extensions: ['xlsx'] }] })
+export async function selectExportDestination(month: string, format: 'xlsx' | 'csv') {
+  return save({ defaultPath: `nominatif-${month}.${format}`, filters: [{ name: format === 'xlsx' ? 'Excel' : 'CSV', extensions: [format] }] })
 }
 
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
