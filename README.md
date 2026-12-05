@@ -35,7 +35,15 @@ Analisis file lokal dirancang berjalan tanpa koneksi internet. Data sesi, stagin
 
 ## Download
 
-**Belum ada installer atau release siap pakai.** Pengembang dapat membangun aplikasi dari source menggunakan langkah di bawah. Build executable macOS Apple Silicon telah berhasil; instalasi pada mesin bersih dan build Windows belum diverifikasi.
+Unduh installer dari halaman **[Releases](https://github.com/SinagaDev/data-analyze-app/releases)**:
+
+| Platform | File release |
+|---|---|
+| macOS Apple Silicon | `.dmg` arm64 |
+| macOS Intel | `.dmg` x64 |
+| Windows 10/11 (x64) | installer `.exe` atau `.msi` |
+
+Release dibuat sebagai **alpha preview** setelah workflow berhasil membangun semua target. Windows mungkin menampilkan SmartScreen karena installer belum ditandatangani. macOS belum notarized dan dapat meminta persetujuan di Privacy & Security. Periksa [status implementasi](docs/implementation-status.md) sebelum memakai aplikasi untuk pekerjaan operasional.
 
 ## Persyaratan
 
