@@ -112,7 +112,7 @@ def initialize_session() -> None:
                 PRIMARY KEY (submission_id, source_row_no)
             );
             CREATE TABLE loan_source_values (
-                submission_id UUID NOT NULL, source_row_no UBIGINT NOT NULL, source_values JSON NOT NULL,
+                submission_id UUID NOT NULL, source_row_no UBIGINT NOT NULL, source_values JSON NOT NULL, sheet_name VARCHAR,
                 PRIMARY KEY (submission_id, source_row_no)
             );
             CREATE TABLE analysis_runs (
@@ -284,6 +284,7 @@ class DiscoverRequest(BaseModel):
 
 class ReviewRequest(BaseModel):
     paths: list[str] = Field(min_length=1, max_length=2000)
+    sheets: dict[str, str] = Field(default_factory=dict)
 
 
 class CandidateMetadata(BaseModel):
@@ -356,6 +357,7 @@ class LoanInput(BaseModel):
 
 class CommitFile(CandidateMetadata):
     expected_sha256: str = Field(min_length=64, max_length=64)
+    sheet_name: str | None = Field(default=None, max_length=255)
 
 
 class CommitRequest(BaseModel):
@@ -549,7 +551,7 @@ def loan_source(submission_id: uuid.UUID, row_no: int):
         exists = db.execute("SELECT 1 FROM loans WHERE submission_id=? AND source_row_no=?", [str(submission_id), row_no]).fetchone()
         if not exists:
             raise HTTPException(404, "Pinjaman tidak ditemukan.")
-        row = db.execute("SELECT source_values FROM loan_source_values WHERE submission_id=? AND source_row_no=?", [str(submission_id), row_no]).fetchone()
+        row = db.execute("SELECT source_values, sheet_name FROM loan_source_values WHERE submission_id=? AND source_row_no=?", [str(submission_id), row_no]).fetchone()
     values = json.loads(row[0]) if row else []
     for entry in values:
         if entry[1] is None:
@@ -558,12 +560,26 @@ def loan_source(submission_id: uuid.UUID, row_no: int):
             entry[1] = f"••••{entry[1][-4:]}" if len(entry[1]) >= 4 else '••••'
         else:
             entry[1] = re.sub(r'(?<!\d)\d{16}(?!\d)', lambda match: '••••' + match.group()[-4:], entry[1])
-    return {"items": values, "source_available": bool(row)}
+    return {"items": values, "source_available": bool(row), "sheet_name": row[1] if row else None}
 
 
 @app.post("/api/v1/imports/discover")
 def imports_discover(payload: DiscoverRequest):
     items, directories, skipped = discover_paths(payload.paths)
+    from openpyxl import load_workbook
+    for item in items:
+        if item["status"] != "ready" or Path(item["path"]).suffix.lower() != '.xlsx':
+            continue
+        try:
+            book = load_workbook(item["path"], read_only=True, data_only=True)
+            try:
+                item['sheets'] = [name for name in book.sheetnames if not re.search(r"hapus[\s_-]*buku|write[\s_-]*off", name, re.IGNORECASE)]
+            finally:
+                book.close()
+            if not item['sheets']:
+                item.update(status='error', message='Workbook hanya berisi sheet Hapus Buku.')
+        except Exception:
+            item.update(status='error', message='Workbook tidak dapat dibaca atau rusak.')
     with DB_LOCK, database_connection() as db:
         for item in items:
             if item["status"] not in {"ready", "duplicate"}:
@@ -637,7 +653,8 @@ def imports_review(payload: ReviewRequest):
         result = {**item, "valid": False, "source_rows": 0, "accepted_rows": 0, "warnings": [], "errors": []}
         if item["status"] == "ready":
             try:
-                headers, rows = iter_source_rows(Path(path_text))
+                headers, rows, sheet_name = iter_source_rows(Path(path_text), payload.sheets.get(path_text))
+                result['sheet_name'] = sheet_name
                 mapping = {HEADERS.get(str(name).strip()): i for i, name in enumerate(headers) if HEADERS.get(str(name).strip())}
                 missing = REQUIRED_HEADERS - set(mapping)
                 if missing:
@@ -670,7 +687,7 @@ def imports_review(payload: ReviewRequest):
             "message": "Validasi selesai. Periksa cakupan dan peringatan sebelum impor."}
 
 
-def iter_source_rows(path: Path):
+def iter_source_rows(path: Path, sheet_name: str | None = None):
     def header_matches(row):
         mapped = {HEADERS.get(str(value).strip()) for value in row}
         return REQUIRED_HEADERS.issubset(mapped)
@@ -706,7 +723,9 @@ def iter_source_rows(path: Path):
                     if number > header_row:
                         yield number, row
 
-        return header, csv_data_rows()
+        if sheet_name:
+            raise ValueError("Pemilihan sheet hanya berlaku untuk XLSX.")
+        return header, csv_data_rows(), None
     elif path.suffix.lower() == ".xlsx":
         from openpyxl import load_workbook
 
@@ -714,6 +733,10 @@ def iter_source_rows(path: Path):
             available = [name for name in book.sheetnames if not re.search(r"hapus[\s_-]*buku|write[\s_-]*off", name, re.IGNORECASE)]
             if not available:
                 raise ValueError("Workbook hanya berisi sheet Hapus Buku; pilih file outstanding.")
+            if sheet_name:
+                if sheet_name not in available:
+                    raise ValueError("Sheet yang dipilih tidak tersedia atau merupakan Hapus Buku.")
+                return book[sheet_name]
             selected = next((name for name in available if "outstanding" in name.casefold() or "pendanaan" in name.casefold()), None)
             return book[selected or (book.active.title if book.active.title in available else available[0])]
 
@@ -746,7 +769,7 @@ def iter_source_rows(path: Path):
             finally:
                 book.close()
 
-        return header, xlsx_data_rows()
+        return header, xlsx_data_rows(), sheet.title
     else:
         raise ValueError("Format tidak didukung")
 
@@ -810,7 +833,7 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
             stat_before = source.stat()
             if item["sha256"] != meta.expected_sha256:
                 raise ValueError("File berubah sejak tahap pemeriksaan. Pindai dan validasi ulang sebelum impor.")
-            headers, rows = iter_source_rows(source)
+            headers, rows, source_sheet = iter_source_rows(source, meta.sheet_name)
             mapping = {HEADERS.get(str(name).strip()): i for i, name in enumerate(headers) if HEADERS.get(str(name).strip())}
             missing = REQUIRED_HEADERS - set(mapping)
             if missing:
@@ -860,7 +883,7 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                                 source_values = [[str(headers[i]) if i < len(headers) and headers[i] else f"Kolom {i + 1}",
                                                   str(values[i]) if i < len(values) and values[i] is not None else None]
                                                  for i in range(max(len(headers), len(values)))]
-                                values_writer.writerow([submission_id, row_no, json.dumps(source_values, ensure_ascii=False)])
+                                values_writer.writerow([submission_id, row_no, json.dumps(source_values, ensure_ascii=False), source_sheet or ''])
                         if count:
                             db.execute(f"COPY loans FROM ? (FORMAT CSV, AUTO_DETECT false, HEADER false, ESCAPE '\"', NULL '{null_marker}')", [str(staged_path)])
                             db.execute("COPY loan_source_values FROM ? (FORMAT CSV, AUTO_DETECT false, HEADER false, ESCAPE '\"')", [str(values_path)])

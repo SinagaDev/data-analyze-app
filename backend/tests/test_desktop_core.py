@@ -90,12 +90,37 @@ class DesktopCoreTests(unittest.TestCase):
         sheet.append(headers)
         sheet.append(['Active', '1234560101900001', 100])
         book.save(path)
-        _, rows = main.iter_source_rows(path)
+        _, rows, _ = main.iter_source_rows(path)
         self.assertEqual(list(rows)[0][1][0], 'Active')
         book.remove(sheet)
         book.save(path)
         with self.assertRaisesRegex(ValueError, 'Hapus Buku'):
             main.iter_source_rows(path)
+
+    def test_selected_workbook_sheet_is_reviewed_imported_and_retained(self):
+        from uuid import UUID
+        path = self.root / 'sheets.xlsx'
+        book = Workbook()
+        book.active.title = 'Outstanding'
+        headers = ['Nama Pemberi Dana', 'Nomor Identitas Penerima Dana', 'Nominal Sisa Pendanaan Berjalan']
+        book.active.append(headers)
+        book.active.append(['Default', '1234560101900001', 100])
+        other = book.create_sheet('Pilihan')
+        other.append(headers)
+        other.append(['Dipilih', '1234560101900001', 200])
+        book.create_sheet('Hapus Buku')
+        book.save(path)
+        candidate = main.imports_discover(main.DiscoverRequest(paths=[str(path)]))['items'][0]
+        self.assertEqual(candidate['sheets'], ['Outstanding', 'Pilihan'])
+        review = main.imports_review(main.ReviewRequest(paths=[str(path)], sheets={str(path): 'Pilihan'}))
+        self.assertEqual(review['items'][0]['sheet_name'], 'Pilihan')
+        result = main.imports_commit(main.CommitRequest(files=[{'path': str(path), 'platform_name': 'A', 'reporting_period': '2026-10-01', 'expected_sha256': candidate['sha256'], 'sheet_name': 'Pilihan'}]))
+        self.assertEqual(result['committed'], 1)
+        sid = UUID(result['items'][0]['submission_id'])
+        self.assertEqual(main.loan_source(sid, 2)['sheet_name'], 'Pilihan')
+        self.assertEqual(main.list_loans(date(2026, 10, 1))['items'][0]['lender_name'], 'Dipilih')
+        with self.assertRaisesRegex(ValueError, 'Hapus Buku'):
+            main.iter_source_rows(path, 'Hapus Buku')
 
     def test_borrower_strict_thresholds_and_kol_differences(self):
         from uuid import uuid4

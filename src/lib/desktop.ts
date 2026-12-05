@@ -13,6 +13,8 @@ export type Candidate = {
   platform_hint: string | null
   reporting_period?: string
   platform_name?: string
+  sheets?: string[]
+  selected_sheet?: string
 }
 
 type Bootstrap = { base_url: string; token: string }

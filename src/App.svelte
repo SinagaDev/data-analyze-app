@@ -8,7 +8,7 @@
   let serviceError = ''
   let candidates: Candidate[] = []
   let reviewOpen = false
-  let reviewRows: { path: string; file_name: string; valid: boolean; source_rows: number; accepted_rows: number; warnings: { row: number; field: string; reason: string }[]; errors: string[] }[] = []
+  let reviewRows: { path: string; file_name: string; sheet_name?: string | null; valid: boolean; source_rows: number; accepted_rows: number; warnings: { row: number; field: string; reason: string }[]; errors: string[] }[] = []
   let busy = false
   let importJobId: string | null = null
   let importProgress = ''
@@ -246,13 +246,13 @@
   }
 
   let loanDialog = false
-  let sourceDetail: { loan: Loan; items: [string, string | null][]; source_available: boolean } | null = null
+  let sourceDetail: { loan: Loan; items: [string, string | null][]; source_available: boolean; sheet_name: string | null } | null = null
   let editingLoan: Loan | null = null
   let loanForm = { submission_id: '', lender_name: '', borrower_name: '', borrower_identity_no: '', loan_id: '', contract_no: '', credit_grade: '', days_past_due: '', outstanding_amount: '', quality_code: '' }
 
   async function showSource(loan: Loan) {
     try {
-      const result = await api<{ items: [string, string | null][]; source_available: boolean }>(`/loans/${loan.submission_id}/${loan.source_row_no}/source`)
+      const result = await api<{ items: [string, string | null][]; source_available: boolean; sheet_name: string | null }>(`/loans/${loan.submission_id}/${loan.source_row_no}/source`)
       sourceDetail = { loan, ...result }
     } catch (error) { serviceError = error instanceof Error ? error.message : 'Sumber pinjaman tidak dapat dimuat.' }
   }
@@ -338,7 +338,7 @@
     busy = true
     try {
       const result = await api<{ accepted: number; message: string; items: typeof reviewRows }>('/imports/review', {
-        method: 'POST', body: JSON.stringify({ paths: [...selected] }),
+        method: 'POST', body: JSON.stringify({ paths: [...selected], sheets: Object.fromEntries(candidates.filter(item => selected.has(item.path) && item.selected_sheet).map(item => [item.path, item.selected_sheet])) }),
       })
       statusMessage = result.message
       reviewRows = result.items
@@ -362,7 +362,7 @@
     try {
       const started = await api<{ job_id: string }>('/jobs/import', {
         method: 'POST', body: JSON.stringify({ files: files.map(item => ({
-          path: item.path, expected_sha256: item.sha256, platform_name: item.platform_name?.trim(), reporting_period: `${item.reporting_period}-01`,
+          path: item.path, expected_sha256: item.sha256, platform_name: item.platform_name?.trim(), reporting_period: `${item.reporting_period}-01`, sheet_name: item.selected_sheet || null,
         })) }),
       })
       importJobId = started.job_id
@@ -454,8 +454,8 @@
 
     {#if candidates.length}
       <section class="card"><div class="card-head"><div><h3>Tinjau file yang ditemukan</h3><p>Pilih file untuk melanjutkan. Platform dan periode harus diperiksa sebelum data disimpan.</p></div><button class="primary" onclick={prepareImport} disabled={busy || selected.size === 0}>{busy ? 'Memproses…' : `Tinjau ${selected.size} file`}</button></div>
-        <div class="table-wrap"><table><thead><tr><th></th><th>File</th><th>Perkiraan platform</th><th>Periode</th><th>Ukuran</th><th>Status</th></tr></thead><tbody>
-          {#each candidates as item (item.path)}<tr><td><input type="checkbox" checked={selected.has(item.path)} disabled={item.status !== 'ready'} onchange={() => toggle(item.path)} aria-label={`Pilih ${item.file_name}`} /></td><td><strong>{item.file_name}</strong><small>{item.relative_path}</small></td><td><input class="meta-input" bind:value={item.platform_name} placeholder={item.platform_hint ?? 'Pilih platform'} aria-label={`Platform ${item.file_name}`} /></td><td><input class="meta-input month" type="month" bind:value={item.reporting_period} aria-label={`Periode ${item.file_name}`} /></td><td>{(item.size_bytes / 1024 / 1024).toFixed(1)} MB</td><td><span class:good={item.status === 'ready'} class="pill">{item.message ?? item.status}</span></td></tr>{/each}
+        <div class="table-wrap"><table><thead><tr><th></th><th>File</th><th>Sheet</th><th>Perkiraan platform</th><th>Periode</th><th>Ukuran</th><th>Status</th></tr></thead><tbody>
+          {#each candidates as item (item.path)}<tr><td><input type="checkbox" checked={selected.has(item.path)} disabled={item.status !== 'ready'} onchange={() => toggle(item.path)} aria-label={`Pilih ${item.file_name}`} /></td><td><strong>{item.file_name}</strong><small>{item.relative_path}</small></td><td>{#if item.sheets?.length}<select class="meta-input" bind:value={item.selected_sheet} aria-label={`Sheet ${item.file_name}`}><option value="">Otomatis</option>{#each item.sheets as sheet}<option value={sheet}>{sheet}</option>{/each}</select>{:else}—{/if}</td><td><input class="meta-input" bind:value={item.platform_name} placeholder={item.platform_hint ?? 'Pilih platform'} aria-label={`Platform ${item.file_name}`} /></td><td><input class="meta-input month" type="month" bind:value={item.reporting_period} aria-label={`Periode ${item.file_name}`} /></td><td>{(item.size_bytes / 1024 / 1024).toFixed(1)} MB</td><td><span class:good={item.status === 'ready'} class="pill">{item.message ?? item.status}</span></td></tr>{/each}
         </tbody></table></div>
       </section>
     {:else if !dashboard?.platforms.length}
@@ -483,7 +483,7 @@
     <dialog open class="confirm-modal" aria-labelledby="confirm-title">
       <div class="eyebrow">KONFIRMASI IMPOR</div><h2 id="confirm-title">Simpan file terpilih?</h2>
       <p>{selected.size} file akan disimpan ke sesi lokal setelah lulus pemeriksaan. Periksa jumlah baris, platform dan periode berikut. File sumber tidak diubah.</p>
-      <ul class="review-list">{#each reviewRows.filter(row => selected.has(row.path)) as row (row.path)}<li><strong>{row.file_name}</strong><span>{row.accepted_rows.toLocaleString('id-ID')} baris siap</span>{#if row.warnings.length}<small>{row.warnings.length} nilai outstanding perlu diperiksa; nilainya akan tetap kosong.</small>{/if}</li>{/each}</ul>
+      <ul class="review-list">{#each reviewRows.filter(row => selected.has(row.path)) as row (row.path)}<li><strong>{row.file_name}{row.sheet_name ? ` · ${row.sheet_name}` : ''}</strong><span>{candidates.find(item => item.path === row.path)?.platform_name || 'Platform belum diisi'} · {candidates.find(item => item.path === row.path)?.reporting_period || 'Periode belum diisi'} · {row.accepted_rows.toLocaleString('id-ID')} baris siap</span>{#if row.warnings.length}<small>{row.warnings.length} peringatan · {row.warnings.map(warning => `baris ${warning.row}: ${warning.reason}`).join('; ')}</small>{/if}</li>{/each}</ul>
       <div class="confirm-actions"><button class="secondary" onclick={() => reviewOpen = false} disabled={busy}>Kembali</button><button class="primary" onclick={commitImport} disabled={busy}>{busy ? 'Menyimpan…' : 'Konfirmasi & impor'}</button></div>
     </dialog>
   </div>
@@ -519,7 +519,7 @@
 
 {#if sourceDetail}
   <div class="modal-backdrop" role="presentation"><dialog open class="confirm-modal evidence-modal" aria-labelledby="source-title">
-    <h2 id="source-title">Nilai sumber pinjaman</h2><p>{sourceDetail.loan.source_file} · baris {sourceDetail.loan.source_row_no}. Nilai berikut berasal dari file saat impor; perubahan manual tidak mengubah file sumber.</p>
+    <h2 id="source-title">Nilai sumber pinjaman</h2><p>{sourceDetail.loan.source_file}{sourceDetail.sheet_name ? ` · sheet ${sourceDetail.sheet_name}` : ''} · baris {sourceDetail.loan.source_row_no}. Nilai berikut berasal dari file saat impor; perubahan manual tidak mengubah file sumber.</p>
     {#if sourceDetail.source_available}<div class="table-wrap"><table><thead><tr><th>Kolom sumber</th><th>Nilai</th></tr></thead><tbody>{#each sourceDetail.items as item}<tr><td>{item[0]}</td><td>{item[1] ?? '—'}</td></tr>{/each}</tbody></table></div>{:else}<p>Pinjaman dibuat manual; tidak ada baris sumber.</p>{/if}
     <div class="confirm-actions"><button class="secondary" onclick={() => sourceDetail = null}>Tutup</button></div>
   </dialog></div>
