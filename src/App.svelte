@@ -246,8 +246,16 @@
   }
 
   let loanDialog = false
+  let sourceDetail: { loan: Loan; items: [string, string | null][]; source_available: boolean } | null = null
   let editingLoan: Loan | null = null
   let loanForm = { submission_id: '', lender_name: '', borrower_name: '', borrower_identity_no: '', loan_id: '', contract_no: '', credit_grade: '', days_past_due: '', outstanding_amount: '', quality_code: '' }
+
+  async function showSource(loan: Loan) {
+    try {
+      const result = await api<{ items: [string, string | null][]; source_available: boolean }>(`/loans/${loan.submission_id}/${loan.source_row_no}/source`)
+      sourceDetail = { loan, ...result }
+    } catch (error) { serviceError = error instanceof Error ? error.message : 'Sumber pinjaman tidak dapat dimuat.' }
+  }
 
   function editLoan(loan?: Loan) {
     editingLoan = loan ?? null
@@ -457,7 +465,7 @@
     {:else if view === 'loans'}
       <section class="analysis-section"><div class="section-heading"><div><h2>Data pinjaman</h2><p>Pencarian dan rincian berdasarkan periode, identitas ditampilkan tersamarkan.</p></div><button class="primary" onclick={() => editLoan()} disabled={!submissions.length || busy}>Tambah pinjaman</button></div>
         <div class="borrower-filters"><input type="month" bind:value={dashboardMonth} onchange={() => { loanOffset = 0; loadLoans() }} aria-label="Periode pinjaman" /><input bind:value={loanSearch} placeholder="Cari platform, lender, borrower atau ID pinjaman" aria-label="Cari pinjaman" onkeydown={(event) => { if (event.key === 'Enter') { loanOffset = 0; loadLoans() } }} /><button class="secondary" onclick={() => { loanOffset = 0; loadLoans() }}>Cari</button></div>
-        <div class="table-wrap"><table><thead><tr><th>Platform</th><th>Lender</th><th>Borrower</th><th>ID pinjaman</th><th>Outstanding</th><th>KOL / DPD</th><th>Sumber</th><th>Aksi</th></tr></thead><tbody>{#each loans as loan}<tr><td>{loan.platform_name}</td><td>{loan.lender_name ?? '—'}</td><td>{loan.borrower_name ?? '—'}<small>{loan.borrower_ref ?? 'Tidak dapat dicocokkan'}</small></td><td>{loan.loan_id ?? '—'}</td><td>{loan.outstanding_amount == null ? 'N/A' : `Rp ${Number(loan.outstanding_amount).toLocaleString('id-ID')}`}</td><td>{loan.quality_code ?? '—'} / {loan.days_past_due ?? '—'}</td><td>{loan.source_file}<small>Baris {loan.source_row_no}</small></td><td><button class="secondary" onclick={() => editLoan(loan)} disabled={busy}>Ubah</button> <button class="secondary" onclick={() => deleteLoan(loan)} disabled={busy}>Hapus</button></td></tr>{/each}</tbody></table></div>
+        <div class="table-wrap"><table><thead><tr><th>Platform</th><th>Lender</th><th>Borrower</th><th>ID pinjaman</th><th>Outstanding</th><th>KOL / DPD</th><th>Sumber</th><th>Aksi</th></tr></thead><tbody>{#each loans as loan}<tr><td>{loan.platform_name}</td><td>{loan.lender_name ?? '—'}</td><td>{loan.borrower_name ?? '—'}<small>{loan.borrower_ref ?? 'Tidak dapat dicocokkan'}</small></td><td>{loan.loan_id ?? '—'}</td><td>{loan.outstanding_amount == null ? 'N/A' : `Rp ${Number(loan.outstanding_amount).toLocaleString('id-ID')}`}</td><td>{loan.quality_code ?? '—'} / {loan.days_past_due ?? '—'}</td><td>{loan.source_file}<small>Baris {loan.source_row_no}</small></td><td><button class="secondary" onclick={() => showSource(loan)} disabled={busy}>Sumber</button> <button class="secondary" onclick={() => editLoan(loan)} disabled={busy}>Ubah</button> <button class="secondary" onclick={() => deleteLoan(loan)} disabled={busy}>Hapus</button></td></tr>{/each}</tbody></table></div>
         <div class="pagination"><span>{loanTotal.toLocaleString('id-ID')} pinjaman</span><div><button class="secondary" disabled={loanOffset === 0} onclick={() => { loanOffset = Math.max(0, loanOffset - 50); loadLoans() }}>Sebelumnya</button><button class="secondary" disabled={loanOffset + 50 >= loanTotal} onclick={() => { loanOffset += 50; loadLoans() }}>Berikutnya</button></div></div>
       </section>
     {:else}
@@ -507,4 +515,12 @@
       <div class="confirm-actions"><button class="secondary" onclick={() => loanDialog = false} disabled={busy}>Batal</button><button class="primary" onclick={saveLoan} disabled={busy}>Simpan</button></div>
     </dialog>
   </div>
+{/if}
+
+{#if sourceDetail}
+  <div class="modal-backdrop" role="presentation"><dialog open class="confirm-modal evidence-modal" aria-labelledby="source-title">
+    <h2 id="source-title">Nilai sumber pinjaman</h2><p>{sourceDetail.loan.source_file} · baris {sourceDetail.loan.source_row_no}. Nilai berikut berasal dari file saat impor; perubahan manual tidak mengubah file sumber.</p>
+    {#if sourceDetail.source_available}<div class="table-wrap"><table><thead><tr><th>Kolom sumber</th><th>Nilai</th></tr></thead><tbody>{#each sourceDetail.items as item}<tr><td>{item[0]}</td><td>{item[1] ?? '—'}</td></tr>{/each}</tbody></table></div>{:else}<p>Pinjaman dibuat manual; tidak ada baris sumber.</p>{/if}
+    <div class="confirm-actions"><button class="secondary" onclick={() => sourceDetail = null}>Tutup</button></div>
+  </dialog></div>
 {/if}

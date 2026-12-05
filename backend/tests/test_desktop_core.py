@@ -395,6 +395,28 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertEqual(job['status'], 'completed')
         self.assertEqual(job['result']['committed'], 1)
 
+    def test_all_source_columns_are_retained_and_identity_is_masked(self):
+        from uuid import UUID
+        path = self.root / 'full.csv'
+        headers = ['Nama Pemberi Dana', 'Nomor Identitas Penerima Dana', 'Nominal Sisa Pendanaan Berjalan'] + [f'Kolom {i}' for i in range(4, 43)]
+        values = ['Lender', '1234560101900001', '100'] + [f'value{i}' for i in range(4, 43)] + ['extra']
+        with path.open('w', newline='', encoding='utf-8') as handle:
+            writer = csv.writer(handle)
+            writer.writerow(headers)
+            writer.writerow(values)
+        sid = self.commit(path)['items'][0]['submission_id']
+        source = main.loan_source(UUID(sid), 2)
+        self.assertTrue(source['source_available'])
+        self.assertEqual(len(source['items']), 43)
+        self.assertEqual(source['items'][1][1], '••••0001')
+        self.assertEqual(source['items'][42], ['Kolom 43', 'extra'])
+        self.assertNotIn('1234560101900001', str(source))
+        with main.database_connection() as db:
+            self.assertIn('1234560101900001', db.execute('SELECT source_values FROM loan_source_values').fetchone()[0])
+        main.delete_loan(UUID(sid), 2)
+        with main.database_connection() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM loan_source_values').fetchone()[0], 0)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -17,7 +17,7 @@ import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, ExitStack
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -109,6 +109,10 @@ def initialize_session() -> None:
                 loan_id VARCHAR, contract_no VARCHAR, credit_grade VARCHAR, days_past_due BIGINT,
                 outstanding_amount DECIMAL(24,2), quality_code SMALLINT,
                 source_file VARCHAR NOT NULL, reporting_period DATE NOT NULL,
+                PRIMARY KEY (submission_id, source_row_no)
+            );
+            CREATE TABLE loan_source_values (
+                submission_id UUID NOT NULL, source_row_no UBIGINT NOT NULL, source_values JSON NOT NULL,
                 PRIMARY KEY (submission_id, source_row_no)
             );
             CREATE TABLE analysis_runs (
@@ -426,6 +430,7 @@ def delete_submission(submission_id: uuid.UUID):
         db.execute("BEGIN TRANSACTION")
         try:
             db.execute("DELETE FROM loans WHERE submission_id=?", [str(submission_id)])
+            db.execute("DELETE FROM loan_source_values WHERE submission_id=?", [str(submission_id)])
             db.execute("DELETE FROM submissions WHERE submission_id=?", [str(submission_id)])
             db.execute("DELETE FROM analysis_runs WHERE reporting_period=?", [period])
             db.execute("INSERT INTO audit_events VALUES (?, 'submission_deleted', ?, current_timestamp)",
@@ -525,6 +530,7 @@ def delete_loan(submission_id: uuid.UUID, row_no: int):
         db.execute("BEGIN TRANSACTION")
         try:
             db.execute("DELETE FROM loans WHERE submission_id=? AND source_row_no=?", [sid, row_no])
+            db.execute("DELETE FROM loan_source_values WHERE submission_id=? AND source_row_no=?", [sid, row_no])
             db.execute("UPDATE submissions SET accepted_rows=greatest(accepted_rows-1, 0) WHERE submission_id=?", [sid])
             db.execute("DELETE FROM analysis_runs WHERE reporting_period=?", [existing[0]])
             db.execute("INSERT INTO audit_events VALUES (?, 'loan_deleted', ?, current_timestamp)",
@@ -535,6 +541,24 @@ def delete_loan(submission_id: uuid.UUID, row_no: int):
             raise
     run_analysis(existing[0])
     return {"status": "deleted"}
+
+
+@app.get("/api/v1/loans/{submission_id}/{row_no}/source")
+def loan_source(submission_id: uuid.UUID, row_no: int):
+    with DB_LOCK, database_connection() as db:
+        exists = db.execute("SELECT 1 FROM loans WHERE submission_id=? AND source_row_no=?", [str(submission_id), row_no]).fetchone()
+        if not exists:
+            raise HTTPException(404, "Pinjaman tidak ditemukan.")
+        row = db.execute("SELECT source_values FROM loan_source_values WHERE submission_id=? AND source_row_no=?", [str(submission_id), row_no]).fetchone()
+    values = json.loads(row[0]) if row else []
+    for entry in values:
+        if entry[1] is None:
+            continue
+        if 'identitas' in entry[0].casefold() or re.search(r'\bnik\b', entry[0], re.IGNORECASE):
+            entry[1] = f"••••{entry[1][-4:]}" if len(entry[1]) >= 4 else '••••'
+        else:
+            entry[1] = re.sub(r'(?<!\d)\d{16}(?!\d)', lambda match: '••••' + match.group()[-4:], entry[1])
+    return {"items": values, "source_available": bool(row)}
 
 
 @app.post("/api/v1/imports/discover")
@@ -804,10 +828,15 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                     source_rows = 0
                     null_marker = f"__NULL_{uuid.uuid4().hex}__"
                     staged_path = None
+                    values_path = None
                     try:
-                        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=STAGING_DIR, delete=False) as staged:
+                        with ExitStack() as stack:
+                            staged = stack.enter_context(tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=STAGING_DIR, delete=False))
                             staged_path = Path(staged.name)
+                            values_file = stack.enter_context(tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=STAGING_DIR, delete=False))
+                            values_path = Path(values_file.name)
                             csv_writer = csv.writer(staged, lineterminator="\n")
+                            values_writer = csv.writer(values_file, lineterminator="\n")
                             def write_row(row):
                                 csv_writer.writerow([null_marker if value is None else value for value in row])
                             for row_no, values in rows:
@@ -828,11 +857,18 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                                     match_key, borrower_ref, val("borrower_name"), val("loan_id"), val("contract_no"),
                                     val("credit_grade"), int(dpd) if dpd is not None and dpd == dpd.to_integral_value() else None,
                                     amount, int(kol) if kol is not None and kol in (1, 2, 3, 4, 5) else None, source.name, meta.reporting_period))
+                                source_values = [[str(headers[i]) if i < len(headers) and headers[i] else f"Kolom {i + 1}",
+                                                  str(values[i]) if i < len(values) and values[i] is not None else None]
+                                                 for i in range(max(len(headers), len(values)))]
+                                values_writer.writerow([submission_id, row_no, json.dumps(source_values, ensure_ascii=False)])
                         if count:
                             db.execute(f"COPY loans FROM ? (FORMAT CSV, AUTO_DETECT false, HEADER false, ESCAPE '\"', NULL '{null_marker}')", [str(staged_path)])
+                            db.execute("COPY loan_source_values FROM ? (FORMAT CSV, AUTO_DETECT false, HEADER false, ESCAPE '\"')", [str(values_path)])
                     finally:
                         if staged_path is not None:
                             staged_path.unlink(missing_ok=True)
+                        if values_path is not None:
+                            values_path.unlink(missing_ok=True)
                     stat_after = source.stat()
                     if (stat_before.st_size, stat_before.st_mtime_ns) != (stat_after.st_size, stat_after.st_mtime_ns):
                         raise ValueError("File berubah saat proses impor. Pindai ulang file sebelum melanjutkan.")
