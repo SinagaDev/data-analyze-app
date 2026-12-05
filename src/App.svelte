@@ -26,6 +26,18 @@
   let borrowerSearch = ''
   let borrowerCriterion = 'all'
   let borrowerOffset = 0
+  let latestRun: { status: string; completed_at: string | null } | null = null
+
+  async function startAnalysis() {
+    busy = true
+    serviceError = ''
+    try {
+      const result = await api<{ reused: boolean }>('/analysis-runs', { method: 'POST', body: JSON.stringify({ reporting_period: `${dashboardMonth}-01` }) })
+      await refreshDashboard()
+      statusMessage = result.reused ? 'Hasil analisis yang sama digunakan kembali.' : 'Analisis selesai.'
+    } catch (error) { serviceError = error instanceof Error ? error.message : 'Analisis gagal.' }
+    finally { busy = false }
+  }
 
   async function exportDashboard() {
     try {
@@ -70,16 +82,18 @@
     if (!serviceReady) return
     try {
       const period = `reporting_period=${dashboardMonth}-01`
-      const [summary, lenderResult, borrowerResult] = await Promise.all([
+      const [summary, lenderResult, borrowerResult, history] = await Promise.all([
         api<Summary>(`/dashboard/summary?${period}`),
         api<{ items: Lender[] }>(`/dashboard/lender-kol-distribution?${period}`),
         loadBorrowers(),
+        api<{ items: { status: string; completed_at: string | null }[] }>(`/analysis-runs?${period}`),
       ])
       dashboard = summary
       lenders = lenderResult.items
       borrowers = borrowerResult.items
       borrowerTotal = borrowerResult.total
       missingIdentityRows = borrowerResult.missing_identity_rows
+      latestRun = history.items[0] ?? null
     }
     catch (error) { dashboard = null; serviceError = error instanceof Error ? error.message : 'Ringkasan belum dapat dimuat.' }
   }
@@ -312,7 +326,7 @@
 
     <section class="dashboard-scope"><label for="sharepoint-url">URL folder SharePoint / OneDrive publik (Anyone)</label><div class="actions"><input id="sharepoint-url" type="url" bind:value={sharepointUrl} placeholder="https://…sharepoint.com/…" /><button class="primary" onclick={discoverSharePoint} disabled={busy || !sharepointUrl.trim()}>Ambil file</button></div></section>
 
-    <section class="dashboard-scope"><div><span class="eyebrow">PERIODE LAPORAN</span><label class="month-label"><input type="month" bind:value={dashboardMonth} onchange={changeDashboardMonth} /> <span>· tiap bulan dihitung terpisah</span></label></div><button class="secondary" onclick={exportDashboard} disabled={busy || !serviceReady}>Ekspor dashboard XLSX</button></section>
+    <section class="dashboard-scope"><div><span class="eyebrow">PERIODE LAPORAN</span><label class="month-label"><input type="month" bind:value={dashboardMonth} onchange={changeDashboardMonth} /> <span>· tiap bulan dihitung terpisah</span></label><small>{latestRun?.completed_at ? `Analisis terakhir: ${new Date(latestRun.completed_at).toLocaleString('id-ID')}` : 'Belum ada analisis selesai untuk periode ini'}</small></div><div class="actions"><button class="secondary" onclick={startAnalysis} disabled={busy || !serviceReady}>Jalankan analisis</button><button class="secondary" onclick={exportDashboard} disabled={busy || !serviceReady}>Ekspor dashboard XLSX</button></div></section>
     {#if dashboard?.platforms.length}
       <section class="metric-grid">{#each dashboard.platforms as platform (platform.platform_name)}
         <article class="metric-card"><div class="metric-title">{platform.platform_name}</div><div class="metric-sub">{platform.loan_rows.toLocaleString('id-ID')} pinjaman · total outstanding Rp {platform.outstanding_amount.toLocaleString('id-ID')}</div><div class="metric-pair"><div><small>TWP 90 · DPD &gt; 90 / total outstanding</small><strong>{platform.twp90_percent == null ? 'N/A' : `${platform.twp90_percent.toFixed(2)}%`}</strong><span>Rp {platform.twp90_amount.toLocaleString('id-ID')}</span></div><div><small>NPF Gross · KOL 3–5 / KOL valid 1–5</small><strong>{platform.npf_gross_percent == null ? 'N/A' : `${platform.npf_gross_percent.toFixed(2)}%`}</strong><span>Rp {platform.npf_gross_amount.toLocaleString('id-ID')} / Rp {platform.npf_valid_outstanding.toLocaleString('id-ID')} · DPD kosong {platform.missing_dpd_rows} · KOL kosong {platform.missing_kol_rows}</span></div></div></article>

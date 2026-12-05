@@ -303,6 +303,17 @@ class SharePointRequest(BaseModel):
     url: str = Field(min_length=1, max_length=8192)
 
 
+class AnalysisRequest(BaseModel):
+    reporting_period: date
+
+    @field_validator('reporting_period')
+    @classmethod
+    def first_day(cls, value):
+        if value.day != 1:
+            raise ValueError('Periode harus dimulai pada tanggal pertama bulan.')
+        return value
+
+
 class ExportRequest(BaseModel):
     path: str = Field(min_length=1)
     reporting_period: date
@@ -409,11 +420,13 @@ def delete_submission(submission_id: uuid.UUID):
             db.execute("DELETE FROM analysis_runs WHERE reporting_period=?", [period])
             db.execute("INSERT INTO audit_events VALUES (?, 'submission_deleted', ?, current_timestamp)",
                        [str(uuid.uuid4()), json.dumps({"submission_id": str(submission_id), "period": period.isoformat()})])
+            remaining = db.execute("SELECT count(*) FROM submissions WHERE reporting_period=?", [period]).fetchone()[0]
             db.execute("COMMIT")
         except Exception:
             db.execute("ROLLBACK")
             raise
-    run_analysis(period)
+    if remaining:
+        run_analysis(period)
     return {"status": "deleted"}
 
 
@@ -850,6 +863,24 @@ def run_analysis(reporting_period: date) -> dict[str, Any]:
         db.execute("INSERT INTO audit_events VALUES (?, 'analysis_completed', ?, current_timestamp)",
                    [str(uuid.uuid4()), json.dumps({"period": reporting_period.isoformat(), "run_id": run_id})])
     return {"run_id": run_id, "reused": False}
+
+
+@app.post("/api/v1/analysis-runs")
+def start_analysis(payload: AnalysisRequest):
+    with DB_LOCK, database_connection() as db:
+        if not db.execute("SELECT count(*) FROM submissions WHERE reporting_period=?", [payload.reporting_period]).fetchone()[0]:
+            raise HTTPException(400, "Belum ada submission untuk periode ini.")
+    return run_analysis(payload.reporting_period)
+
+
+@app.get("/api/v1/analysis-runs")
+def analysis_history(reporting_period: date):
+    with DB_LOCK, database_connection() as db:
+        rows = db.execute("""SELECT run_id, status, started_at, completed_at FROM analysis_runs
+                             WHERE reporting_period=? ORDER BY started_at DESC LIMIT 20""", [reporting_period]).fetchall()
+    return {"items": [{"run_id": str(row[0]), "status": row[1],
+                        "started_at": row[2].isoformat() + 'Z' if row[2] else None,
+                        "completed_at": row[3].isoformat() + 'Z' if row[3] else None} for row in rows]}
 
 
 @app.get("/api/v1/dashboard/summary")

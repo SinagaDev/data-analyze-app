@@ -254,6 +254,15 @@ class DesktopCoreTests(unittest.TestCase):
             after = db.execute('SELECT borrower_match_key FROM loans WHERE submission_id=?', [sid]).fetchone()[0]
         self.assertEqual(before, after)
 
+    def test_manual_analysis_reuses_current_result_and_rejects_empty_period(self):
+        with self.assertRaises(HTTPException):
+            main.start_analysis(main.AnalysisRequest(reporting_period='2026-10-01'))
+        path = self.create_csv('source.csv', [['Lender', '1234560101900001', '100', '1', '0']])
+        self.commit(path)
+        result = main.start_analysis(main.AnalysisRequest(reporting_period='2026-10-01'))
+        self.assertTrue(result['reused'])
+        self.assertEqual(main.analysis_history(date(2026, 10, 1))['items'][0]['status'], 'completed')
+
 
 if __name__ == '__main__':
     unittest.main()

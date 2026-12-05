@@ -8,7 +8,7 @@ Audit: 5 December 2026. Scope: desktop PRD D1–D17 in `PRD.md` and the current 
 |---|---|---|
 | D1–D3 objective, stack and scope | Partial | Tauri, Svelte, Python sidecar and session DuckDB exist. The application has no login or scheduled Monitoring, as specified. Web parity remains incomplete. |
 | D4 lifecycle and protection | Partial | Instance lock, per-user storage, loopback, token, host/origin checks and child handshake exist. A close warning exists; startup recovery, full job shutdown, orphan recovery, disk-space checks and native security/lifecycle tests remain. |
-| D5 workflow | Partial | File/folder discovery, review, commit and summary exist. Dashboard XLSX export exists; sheet/mapping controls, batch defaults, progress, job queue, selected-platform runs and full evidence remain incomplete. |
+| D5 workflow | Partial | File/folder discovery, review, commit and summary exist. Dashboard XLSX export exists; sheet/mapping controls, batch defaults, progress, job queue, selected-platform runs and full evidence remain incomplete. Manual analysis and latest completion time are available. |
 | D6.1 discovery and versions | Partial | Recursive local scanning, skip statuses, hints and content hashes exist. Stable source identity throughout review, comprehensive duplicate/version handling, explicit replacement and logical parts remain. |
 | D6.1a SharePoint | Partial | Public SharePoint folder/file links can stage supported files. Live Anyone link, offline handling, incomplete downloads, per-file errors, link forms and nested-folder parity need verification; private links are excluded. |
 | D6.2 parsing and validation | Partial | Basic CSV/XLSX, required headers, row review and atomic per-file commits exist. Sheet selection, full column mapping, configurable encoding/locale, issue accounting, write-off import, versions and detailed validation reports remain. |
@@ -37,7 +37,7 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 | Loan list, detail, create, edit, delete | Partial: list, search, pagination and basic create/edit/delete exist with analysis invalidation; full fields, detail and baseline reconciliation remain missing. |
 | Submission upload, status, preview, validation, issues, commit, delete | Partial: local discovery/review/commit only; session history and deletion exist; job status, versioning and detailed issues are missing. |
 | Operators and settings | Missing. |
-| Analysis runs, coverage, findings and scenario catalog | Partial: internal monthly summary records; web run APIs, history, findings and scenario catalog missing. |
+| Analysis runs, coverage, findings and scenario catalog | Partial: monthly analysis can be started manually and its latest history displayed; full web run history, findings and scenario catalog remain missing. |
 | Resume and month comparisons | Missing. |
 | CSV/XLSX exports and evidence | Partial: dashboard XLSX includes summary, lender, borrower and loan sheets; CSV and full web export/evidence parity remain missing. |
 | Monitoring, scheduled sources and login | Intentionally excluded by D3; manual public SharePoint import is partial. |
