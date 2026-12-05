@@ -188,6 +188,8 @@
     {#if serviceError}<div class="alert">{serviceError}</div>{/if}
     {#if statusMessage}<div class="notice">{statusMessage}</div>{/if}
 
+    <section class="intro"><div><div class="eyebrow">SESI BARU</div><h2>Mulai dengan file laporan</h2><p>Pilih beberapa file nominatif sekaligus atau periksa satu folder beserta subfoldernya. File sumber tidak diubah.</p></div><div class="actions"><button class="secondary" onclick={() => discover('files')} disabled={busy}>Pilih file</button><button class="primary" onclick={() => discover('folder')} disabled={busy}>{busy ? 'Memindai…' : 'Pilih folder'}</button></div></section>
+
     <section class="dashboard-scope"><div><span class="eyebrow">PERIODE LAPORAN</span><label class="month-label"><input type="month" bind:value={dashboardMonth} onchange={changeDashboardMonth} /> <span>· tiap bulan dihitung terpisah</span></label></div></section>
     {#if dashboard?.platforms.length}
       <section class="metric-grid">{#each dashboard.platforms as platform (platform.platform_name)}
@@ -208,8 +210,6 @@
       </tbody></table></div>{:else}<p class="empty-inline">Tidak ada borrower untuk filter ini.</p>{/if}
       <div class="pagination"><span>Menampilkan {borrowerTotal ? borrowerOffset + 1 : 0}–{Math.min(borrowerOffset + 50, borrowerTotal)} dari {borrowerTotal.toLocaleString('id-ID')}</span><div><button class="secondary" onclick={() => moveBorrowerPage(-1)} disabled={borrowerOffset === 0}>Sebelumnya</button><button class="secondary" onclick={() => moveBorrowerPage(1)} disabled={borrowerOffset + 50 >= borrowerTotal}>Berikutnya</button></div></div>
     </section>
-
-    <section class="intro"><div><div class="eyebrow">SESI BARU</div><h2>Mulai dengan file laporan</h2><p>Pilih beberapa file nominatif sekaligus atau periksa satu folder beserta subfoldernya. File sumber tidak diubah.</p></div><div class="actions"><button class="secondary" onclick={() => discover('files')} disabled={busy}>Pilih file</button><button class="primary" onclick={() => discover('folder')} disabled={busy}>{busy ? 'Memindai…' : 'Pilih folder'}</button></div></section>
 
     {#if candidates.length}
       <section class="card"><div class="card-head"><div><h3>Tinjau file yang ditemukan</h3><p>Pilih file untuk melanjutkan. Platform dan periode harus diperiksa sebelum data disimpan.</p></div><button class="primary" onclick={prepareImport} disabled={busy || selected.size === 0}>{busy ? 'Memproses…' : `Tinjau ${selected.size} file`}</button></div>

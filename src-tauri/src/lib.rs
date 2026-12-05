@@ -62,6 +62,7 @@ pub fn run() {
         .manage(Mutex::new(ServiceState::default()))
         .invoke_handler(tauri::generate_handler![local_service])
         .setup(|app| {
+            println!("Memulai layanan analisis dan database lokal...");
             let data_dir = app.path().app_data_dir()?;
             fs::create_dir_all(&data_dir)?;
             #[cfg(unix)]
@@ -99,7 +100,11 @@ pub fn run() {
                                 }
                             }
                         }
+                        CommandEvent::Stderr(line) => {
+                            eprintln!("[layanan lokal] {}", String::from_utf8_lossy(&line));
+                        }
                         CommandEvent::Terminated(payload) => {
+                            eprintln!("Layanan lokal berhenti ({:?}).", payload.code);
                             if let Some(sender) = handshake_sender.take() {
                                 let _ = sender.send(Err(format!(
                                     "Layanan analisis berhenti saat startup ({:?}).",
@@ -131,6 +136,7 @@ pub fn run() {
                 let _ = child.kill();
                 return Err(error.into());
             }
+            println!("Layanan dan database lokal siap di 127.0.0.1:{port}.");
             let state = app.state::<Mutex<ServiceState>>();
             let mut state = state
                 .lock()
