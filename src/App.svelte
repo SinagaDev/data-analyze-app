@@ -1,0 +1,237 @@
+<script lang="ts">
+  import { onMount } from 'svelte'
+  import { api, selectImportSource, type Candidate } from './lib/desktop'
+
+  let serviceReady = false
+  let serviceError = ''
+  let candidates: Candidate[] = []
+  let reviewOpen = false
+  let reviewRows: { path: string; file_name: string; valid: boolean; source_rows: number; accepted_rows: number; warnings: { row: number; field: string; reason: string }[]; errors: string[] }[] = []
+  let busy = false
+  let statusMessage = ''
+  let selected = new Set<string>()
+  let storage: { location: string; used_bytes: number; free_bytes: number } | null = null
+  let dashboardMonth = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`
+  type Summary = { reporting_period: string; platforms: { platform_name: string; loan_rows: number; outstanding_amount: number; twp90_amount: number; twp90_percent: number | null; npf_gross_amount: number; npf_valid_outstanding: number; npf_gross_percent: number | null; missing_dpd_rows: number; missing_kol_rows: number }[] }
+  let dashboard: Summary | null = null
+  type Lender = { platform_name: string; lender_ref: string; lender_name: string; lender_key_type: string; outstanding_amount: number; platform_outstanding: number; lender_share_percent: number | null; loan_count: number; borrower_count: number; quality_codes: { code: string | null; outstanding_amount: number; outstanding_share_percent: number | null; loan_count: number }[] }
+  type Borrower = { borrower_key: string; borrower_ref: string; borrower_name: string; total_outstanding: number; platform_count: number; criteria_flags: { platforms_gt3: boolean; outstanding_gt_100m: boolean; kol_3_5: boolean; quality_different: boolean; within_platform_difference: boolean; across_platform_difference: boolean }; within_platform_difference: boolean; across_platform_difference: boolean; platforms: { platform_name: string; outstanding_amount: number; quality_codes: number[] }[] }
+  let lenders: Lender[] = []
+  let borrowers: Borrower[] = []
+  let borrowerTotal = 0
+  let missingIdentityRows = 0
+  let borrowerSearch = ''
+  let borrowerCriterion = 'all'
+  let borrowerOffset = 0
+
+  onMount(async () => {
+    try {
+      const state = await api<{ status: string; storage: typeof storage }>('/session/status')
+      serviceReady = state.status === 'ready'
+      storage = state.storage
+      await refreshDashboard()
+    } catch (error) {
+      serviceError = error instanceof Error ? error.message : 'Layanan analisis lokal belum siap.'
+    }
+  })
+
+  async function refreshDashboard() {
+    if (!serviceReady) return
+    try {
+      const period = `reporting_period=${dashboardMonth}-01`
+      const [summary, lenderResult, borrowerResult] = await Promise.all([
+        api<Summary>(`/dashboard/summary?${period}`),
+        api<{ items: Lender[] }>(`/dashboard/lender-kol-distribution?${period}`),
+        loadBorrowers(),
+      ])
+      dashboard = summary
+      lenders = lenderResult.items
+      borrowers = borrowerResult.items
+      borrowerTotal = borrowerResult.total
+      missingIdentityRows = borrowerResult.missing_identity_rows
+    }
+    catch (error) { dashboard = null; serviceError = error instanceof Error ? error.message : 'Ringkasan belum dapat dimuat.' }
+  }
+
+  async function changeDashboardMonth() {
+    borrowerOffset = 0
+    await refreshDashboard()
+  }
+
+  async function loadBorrowers() {
+    const params = new URLSearchParams({
+      reporting_period: `${dashboardMonth}-01`, limit: '50', offset: String(borrowerOffset),
+      search: borrowerSearch, criterion: borrowerCriterion,
+    })
+    return api<{ items: Borrower[]; total: number; missing_identity_rows: number }>(`/dashboard/borrower-exposures?${params}`)
+  }
+
+  async function applyBorrowerFilters() {
+    borrowerOffset = 0
+    try {
+      const result = await loadBorrowers()
+      borrowers = result.items
+      borrowerTotal = result.total
+      missingIdentityRows = result.missing_identity_rows
+      serviceError = ''
+    } catch (error) {
+      serviceError = error instanceof Error ? error.message : 'Pencarian borrower gagal.'
+    }
+  }
+
+  async function moveBorrowerPage(step: number) {
+    borrowerOffset = Math.max(0, Math.min(borrowerOffset + step * 50, Math.max(0, borrowerTotal - 1)))
+    try {
+      const result = await loadBorrowers()
+      borrowers = result.items
+      borrowerTotal = result.total
+      missingIdentityRows = result.missing_identity_rows
+    } catch (error) {
+      serviceError = error instanceof Error ? error.message : 'Halaman borrower gagal dimuat.'
+    }
+  }
+
+  function filteredBorrowers() {
+    const query = borrowerSearch.trim().toLocaleLowerCase('id-ID')
+    return borrowers.filter(item => {
+      const matchesQuery = !query || `${item.borrower_name} ${item.borrower_ref} ${item.platforms.map(platform => platform.platform_name).join(' ')}`.toLocaleLowerCase('id-ID').includes(query)
+      const matchesCriterion = borrowerCriterion === 'all' || item.criteria_flags[borrowerCriterion as keyof Borrower['criteria_flags']]
+      return matchesQuery && matchesCriterion
+    })
+  }
+
+  async function discover(kind: 'files' | 'folder') {
+    serviceError = ''
+    statusMessage = ''
+    const paths = await selectImportSource(kind)
+    if (!paths.length) return
+    busy = true
+    try {
+      const result = await api<{ items: Candidate[]; scanned_directories: number; skipped: number }>('/imports/discover', {
+        method: 'POST', body: JSON.stringify({ paths }),
+      })
+      candidates = result.items
+      candidates = candidates.map(item => ({ ...item, reporting_period: item.period_hint ?? '', platform_name: '' }))
+      selected = new Set(result.items.filter(item => item.status === 'ready').map(item => item.path))
+      statusMessage = `${result.items.length} file ditemukan · ${result.scanned_directories} folder diperiksa · ${result.skipped} dilewati.`
+    } catch (error) {
+      serviceError = error instanceof Error ? error.message : 'Pemindaian file gagal.'
+    } finally { busy = false }
+  }
+
+  function toggle(path: string) {
+    const next = new Set(selected)
+    next.has(path) ? next.delete(path) : next.add(path)
+    selected = next
+  }
+
+  async function prepareImport() {
+    busy = true
+    try {
+      const result = await api<{ accepted: number; message: string; items: typeof reviewRows }>('/imports/review', {
+        method: 'POST', body: JSON.stringify({ paths: [...selected] }),
+      })
+      statusMessage = result.message
+      reviewRows = result.items
+      const invalid = result.items.filter(item => !item.valid)
+      serviceError = invalid.map(item => `${item.file_name}: ${item.errors.join(', ')}`).join(' · ')
+      selected = new Set(result.items.filter(item => item.valid).map(item => item.path))
+      if (result.accepted > 0) reviewOpen = true
+    } catch (error) {
+      serviceError = error instanceof Error ? error.message : 'Validasi file gagal.'
+    } finally { busy = false }
+  }
+
+  async function commitImport() {
+    const files = candidates.filter(item => selected.has(item.path))
+    if (files.some(item => !item.platform_name?.trim() || !/^\d{4}-\d{2}$/.test(item.reporting_period ?? ''))) {
+      serviceError = 'Lengkapi platform dan periode (YYYY-MM) untuk setiap file yang dipilih.'
+      return
+    }
+    busy = true
+    serviceError = ''
+    try {
+      const result = await api<{ committed: number; failed: number; items: { file_name: string; status: string; message?: string; rows?: number }[] }>('/imports/commit', {
+        method: 'POST', body: JSON.stringify({ files: files.map(item => ({
+          path: item.path, expected_sha256: item.sha256, platform_name: item.platform_name?.trim(), reporting_period: `${item.reporting_period}-01`,
+        })) }),
+      })
+      statusMessage = `${result.committed} file tersimpan · ${result.failed} gagal. ${result.items.filter(item => item.status === 'committed').map(item => `${item.file_name}: ${item.rows} baris`).join(' · ')}`
+      const committedPaths = new Set(files.filter((_, index) => result.items[index]?.status === 'committed').map(item => item.path))
+      candidates = candidates.filter(item => !committedPaths.has(item.path))
+      selected = new Set(candidates.filter(item => item.status === 'ready').map(item => item.path))
+      reviewOpen = false
+      if (result.failed) serviceError = result.items.filter(item => item.status === 'failed').map(item => `${item.file_name}: ${item.message}`).join(' · ')
+      await refreshDashboard()
+    } catch (error) {
+      serviceError = error instanceof Error ? error.message : 'Impor gagal.'
+    } finally { busy = false }
+  }
+</script>
+
+<svelte:head><title>Nominatif Analyst</title></svelte:head>
+
+<div class="shell">
+  <aside class="rail">
+    <div class="brand-mark">NA</div>
+    <div class="rail-label">WORKSPACE</div>
+    <button class="nav active">◫ <span>Dashboard</span></button>
+    <button class="nav">▤ <span>Data pinjaman</span></button>
+    <button class="nav">⇄ <span>NIK & kualitas berbeda</span></button>
+    <button class="nav">▧ <span>Submission</span></button>
+    <button class="nav">⚙ <span>Pengaturan</span></button>
+    <div class="rail-bottom"><span class:online={serviceReady}></span> {serviceReady ? 'Layanan lokal siap' : 'Menghubungkan'}</div>
+  </aside>
+
+  <main>
+    <header><div><div class="eyebrow">NOMINATIF ANALYST / DESKTOP</div><h1>Dashboard</h1></div><div class="period">Sesi analisis lokal <span>·</span> Data dibersihkan saat aplikasi dibuka kembali</div></header>
+    {#if serviceError}<div class="alert">{serviceError}</div>{/if}
+    {#if statusMessage}<div class="notice">{statusMessage}</div>{/if}
+
+    <section class="dashboard-scope"><div><span class="eyebrow">PERIODE LAPORAN</span><label class="month-label"><input type="month" bind:value={dashboardMonth} onchange={changeDashboardMonth} /> <span>· tiap bulan dihitung terpisah</span></label></div></section>
+    {#if dashboard?.platforms.length}
+      <section class="metric-grid">{#each dashboard.platforms as platform (platform.platform_name)}
+        <article class="metric-card"><div class="metric-title">{platform.platform_name}</div><div class="metric-sub">{platform.loan_rows.toLocaleString('id-ID')} pinjaman · total outstanding Rp {platform.outstanding_amount.toLocaleString('id-ID')}</div><div class="metric-pair"><div><small>TWP 90 · DPD &gt; 90 / total outstanding</small><strong>{platform.twp90_percent == null ? 'N/A' : `${platform.twp90_percent.toFixed(2)}%`}</strong><span>Rp {platform.twp90_amount.toLocaleString('id-ID')}</span></div><div><small>NPF Gross · KOL 3–5 / KOL valid 1–5</small><strong>{platform.npf_gross_percent == null ? 'N/A' : `${platform.npf_gross_percent.toFixed(2)}%`}</strong><span>Rp {platform.npf_gross_amount.toLocaleString('id-ID')} / Rp {platform.npf_valid_outstanding.toLocaleString('id-ID')} · DPD kosong {platform.missing_dpd_rows} · KOL kosong {platform.missing_kol_rows}</span></div></div></article>
+      {/each}</section>
+    {/if}
+
+    <section class="analysis-section"><div class="section-heading"><div><div class="eyebrow">SKENARIO 2</div><h2>Porsi pemberi dana & kualitas pendanaan</h2></div><span>{dashboardMonth}</span></div>
+      {#if lenders.length}<div class="table-wrap"><table><thead><tr><th>Platform</th><th>Pemberi dana</th><th>Porsi platform</th><th>Outstanding</th><th>KOL 1–5 dan tidak terklasifikasi</th><th>Pinjaman / borrower</th></tr></thead><tbody>
+        {#each lenders as lender (`${lender.platform_name}:${lender.lender_ref}`)}<tr><td>{lender.platform_name}</td><td><strong>{lender.lender_name}</strong><small>{lender.lender_key_type === 'identity' ? 'Dikelompokkan menurut nomor identitas lender' : lender.lender_key_type === 'name' ? 'Fallback nama ternormalisasi; dapat ambigu' : lender.lender_key_type === 'unassigned' ? 'Lender tidak teridentifikasi' : 'ID lender'}</small></td><td>{lender.lender_share_percent == null ? 'N/A' : `${lender.lender_share_percent.toFixed(2)}%`}</td><td>Rp {lender.outstanding_amount.toLocaleString('id-ID')}</td><td>{#each lender.quality_codes as quality, i (`${quality.code}-${i}`)}<span class="kol-chip">KOL {quality.code ?? 'Tidak diketahui'} · {quality.outstanding_share_percent == null ? 'N/A' : `${quality.outstanding_share_percent.toFixed(1)}%`}</span>{/each}</td><td>{lender.loan_count} / {lender.borrower_count}</td></tr>{/each}
+      </tbody></table></div>{:else}<p class="empty-inline">Belum ada data lender pada periode ini.</p>{/if}
+    </section>
+
+    <section class="analysis-section"><div class="section-heading"><div><div class="eyebrow">SKENARIO 3 & 4</div><h2>Eksposur borrower dan perbedaan KOL</h2><p>Masuk bila ada sedikitnya 4 platform positif, total di atas Rp100 juta, KOL 3–5, atau KOL berbeda. Identitas tidak valid/tidak tersedia: {missingIdentityRows.toLocaleString('id-ID')} baris.</p></div><span>{borrowerTotal.toLocaleString('id-ID')} borrower cocok</span></div>
+      <div class="borrower-filters"><input bind:value={borrowerSearch} onkeydown={(event) => event.key === 'Enter' && applyBorrowerFilters()} placeholder="Cari nama, identitas tersamarkan, atau platform" aria-label="Cari borrower" /><select bind:value={borrowerCriterion} aria-label="Filter kriteria"><option value="all">Semua kriteria</option><option value="platforms_gt3">Lebih dari 3 platform</option><option value="outstanding_gt_100m">Di atas Rp100 juta</option><option value="kol_3_5">KOL 3–5</option><option value="within_platform_difference">KOL berbeda dalam platform</option><option value="across_platform_difference">KOL berbeda lintas platform</option><option value="quality_different">Semua borrower dengan KOL berbeda</option></select><button class="secondary" onclick={applyBorrowerFilters}>Cari / filter</button></div>
+      {#if filteredBorrowers().length}<div class="table-wrap"><table><thead><tr><th>Borrower</th><th>Total / platform</th><th>Flag</th><th>Rincian platform dan KOL</th></tr></thead><tbody>
+        {#each filteredBorrowers() as borrower (borrower.borrower_key)}<tr><td><strong>{borrower.borrower_name || 'Nama tidak tersedia'}</strong><small>{borrower.borrower_ref}</small></td><td>Rp {borrower.total_outstanding.toLocaleString('id-ID')}<small>{borrower.platform_count} platform positif</small></td><td>{#if borrower.criteria_flags.platforms_gt3}<span class="flag">&gt;3 platform</span>{/if}{#if borrower.criteria_flags.outstanding_gt_100m}<span class="flag">&gt;Rp100 jt</span>{/if}{#if borrower.criteria_flags.kol_3_5}<span class="flag">KOL 3–5</span>{/if}{#if borrower.criteria_flags.quality_different}<span class="flag">KOL berbeda</span>{/if}{#if borrower.within_platform_difference}<small>Berbeda dalam platform</small>{/if}{#if borrower.across_platform_difference}<small>Berbeda lintas platform</small>{/if}</td><td>{#each borrower.platforms as platform (platform.platform_name)}<span class="kol-chip">{platform.platform_name} · {platform.quality_codes.join(', ') || 'KOL tidak diketahui'}</span>{/each}</td></tr>{/each}
+      </tbody></table></div>{:else}<p class="empty-inline">Tidak ada borrower untuk filter ini.</p>{/if}
+      <div class="pagination"><span>Menampilkan {borrowerTotal ? borrowerOffset + 1 : 0}–{Math.min(borrowerOffset + 50, borrowerTotal)} dari {borrowerTotal.toLocaleString('id-ID')}</span><div><button class="secondary" onclick={() => moveBorrowerPage(-1)} disabled={borrowerOffset === 0}>Sebelumnya</button><button class="secondary" onclick={() => moveBorrowerPage(1)} disabled={borrowerOffset + 50 >= borrowerTotal}>Berikutnya</button></div></div>
+    </section>
+
+    <section class="intro"><div><div class="eyebrow">SESI BARU</div><h2>Mulai dengan file laporan</h2><p>Pilih beberapa file nominatif sekaligus atau periksa satu folder beserta subfoldernya. File sumber tidak diubah.</p></div><div class="actions"><button class="secondary" onclick={() => discover('files')} disabled={busy}>Pilih file</button><button class="primary" onclick={() => discover('folder')} disabled={busy}>{busy ? 'Memindai…' : 'Pilih folder'}</button></div></section>
+
+    {#if candidates.length}
+      <section class="card"><div class="card-head"><div><h3>Tinjau file yang ditemukan</h3><p>Pilih file untuk melanjutkan. Platform dan periode harus diperiksa sebelum data disimpan.</p></div><button class="primary" onclick={prepareImport} disabled={busy || selected.size === 0}>{busy ? 'Memproses…' : `Tinjau ${selected.size} file`}</button></div>
+        <div class="table-wrap"><table><thead><tr><th></th><th>File</th><th>Perkiraan platform</th><th>Periode</th><th>Ukuran</th><th>Status</th></tr></thead><tbody>
+          {#each candidates as item (item.path)}<tr><td><input type="checkbox" checked={selected.has(item.path)} disabled={item.status !== 'ready'} onchange={() => toggle(item.path)} aria-label={`Pilih ${item.file_name}`} /></td><td><strong>{item.file_name}</strong><small>{item.relative_path}</small></td><td><input class="meta-input" bind:value={item.platform_name} placeholder={item.platform_hint ?? 'Pilih platform'} aria-label={`Platform ${item.file_name}`} /></td><td><input class="meta-input month" type="month" bind:value={item.reporting_period} aria-label={`Periode ${item.file_name}`} /></td><td>{(item.size_bytes / 1024 / 1024).toFixed(1)} MB</td><td><span class:good={item.status === 'ready'} class="pill">{item.message ?? item.status}</span></td></tr>{/each}
+        </tbody></table></div>
+      </section>
+    {:else}
+      <section class="empty"><div class="empty-icon">↥</div><h3>Belum ada data di sesi ini</h3><p>Data tetap berada di perangkat. Hasil yang dibutuhkan dapat diekspor sebelum aplikasi ditutup.</p><button class="primary" onclick={() => discover('files')} disabled={busy}>Pilih file nominatif</button></section>
+    {/if}
+
+    <footer>{#if storage}<span>Penyimpanan sesi: {storage.location} · {(storage.used_bytes / 1024 / 1024).toFixed(0)} MB terpakai</span>{/if}<span>Analisis memerlukan pemeriksaan cakupan dan sumber data.</span></footer>
+  </main>
+</div>
+
+{#if reviewOpen}
+  <div class="modal-backdrop" role="presentation">
+    <dialog open class="confirm-modal" aria-labelledby="confirm-title">
+      <div class="eyebrow">KONFIRMASI IMPOR</div><h2 id="confirm-title">Simpan file terpilih?</h2>
+      <p>{selected.size} file akan disimpan ke sesi lokal setelah lulus pemeriksaan. Periksa jumlah baris, platform dan periode berikut. File sumber tidak diubah.</p>
+      <ul class="review-list">{#each reviewRows.filter(row => selected.has(row.path)) as row (row.path)}<li><strong>{row.file_name}</strong><span>{row.accepted_rows.toLocaleString('id-ID')} baris siap</span>{#if row.warnings.length}<small>{row.warnings.length} nilai outstanding perlu diperiksa; nilainya akan tetap kosong.</small>{/if}</li>{/each}</ul>
+      <div class="confirm-actions"><button class="secondary" onclick={() => reviewOpen = false} disabled={busy}>Kembali</button><button class="primary" onclick={commitImport} disabled={busy}>{busy ? 'Menyimpan…' : 'Konfirmasi & impor'}</button></div>
+    </dialog>
+  </div>
+{/if}

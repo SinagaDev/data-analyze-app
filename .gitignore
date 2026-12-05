@@ -1,0 +1,9 @@
+node_modules/
+dist/
+backend/.venv/
+backend/build/
+backend/dist/
+backend/src/**/*.py[cod]
+src-tauri/target/
+src-tauri/binaries/*
+!src-tauri/binaries/.gitkeep

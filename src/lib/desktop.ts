@@ -1,0 +1,47 @@
+import { invoke } from '@tauri-apps/api/core'
+import { open } from '@tauri-apps/plugin-dialog'
+
+export type Candidate = {
+  path: string
+  relative_path: string
+  file_name: string
+  size_bytes: number
+  sha256: string | null
+  status: 'ready' | 'duplicate' | 'unsupported' | 'skipped' | 'error'
+  message: string | null
+  period_hint: string | null
+  platform_hint: string | null
+  reporting_period?: string
+  platform_name?: string
+}
+
+type Bootstrap = { base_url: string; token: string }
+
+let bootstrapPromise: Promise<Bootstrap> | undefined
+function bootstrap() {
+  bootstrapPromise ??= invoke<Bootstrap>('local_service')
+  return bootstrapPromise
+}
+
+export async function selectImportSource(kind: 'files' | 'folder') {
+  const selected = await open({
+    multiple: kind === 'files',
+    directory: kind === 'folder',
+    filters: kind === 'files' ? [{ name: 'Nominatif', extensions: ['csv', 'xlsx'] }] : undefined,
+  })
+  if (!selected) return []
+  return Array.isArray(selected) ? selected : [selected]
+}
+
+export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const service = await bootstrap()
+  const headers = new Headers(init.headers)
+  headers.set('X-Session-Token', service.token)
+  if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
+  const response = await fetch(`${service.base_url}/api/v1${path}`, { ...init, headers, cache: 'no-store' })
+  if (!response.ok) {
+    const payload = await response.json().catch(() => null) as { detail?: string } | null
+    throw new Error(payload?.detail ?? `Layanan lokal merespons ${response.status}.`)
+  }
+  return response.json() as Promise<T>
+}

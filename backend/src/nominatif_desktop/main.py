@@ -1,0 +1,796 @@
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import calendar
+import re
+import secrets
+import shutil
+import socket
+import sys
+import threading
+import uuid
+import zipfile
+from decimal import Decimal, InvalidOperation
+from contextlib import asynccontextmanager
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, field_validator
+
+
+DATA_DIR = Path(os.environ.get("NOMINATIF_DATA_DIR", Path.home() / ".local" / "share" / "nominatif-analyst"))
+SESSION_DIR = DATA_DIR / "session"
+STAGING_DIR = DATA_DIR / "staging"
+DB_PATH = SESSION_DIR / "session.duckdb"
+TOKEN = os.environ.get("NOMINATIF_SESSION_TOKEN", "")
+INSTANCE_ID = secrets.token_urlsafe(18)
+MATCH_KEY = secrets.token_bytes(32)
+SESSION_INITIALIZED = False
+DB_LOCK = threading.RLock()
+MAX_FILE_BYTES = 500 * 1024 * 1024
+SUPPORTED = {".csv", ".xlsx"}
+TEMP_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
+MONTHS = {"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MEI": 5, "MAY": 5, "JUN": 6, "JUL": 7, "AGU": 8, "AUG": 8, "SEP": 9, "OKT": 10, "OCT": 10, "NOV": 11, "DES": 12, "DEC": 12}
+HEADERS = {
+    "ID Pemberi Dana": "lender_id", "Nomor Identitas Pemberi Dana": "lender_identity_no", "Nama Pemberi Dana": "lender_name",
+    "ID Penerima Dana": "borrower_id", "Nomor Identitas Penerima Dana": "borrower_identity_no",
+    "Nama Penerima Dana": "borrower_name", "Tanggal Lahir": "borrower_birth_date", "ID Pinjaman": "loan_id", "Nomor Kontrak": "contract_no",
+    "Credit Grade": "credit_grade", "Hari Keterlambatan": "days_past_due",
+    "Nominal Sisa Pendanaan Berjalan": "outstanding_amount", "Kode Kualitas Pendanaan": "quality_code",
+}
+REQUIRED_HEADERS = {"lender_name", "borrower_identity_no", "outstanding_amount"}
+
+
+def connect() -> duckdb.DuckDBPyConnection:
+    return duckdb.connect(str(DB_PATH))
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def database_connection():
+    db = connect()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def initialize_session() -> None:
+    global SESSION_INITIALIZED
+    SESSION_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    STAGING_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        SESSION_DIR.chmod(0o700)
+        STAGING_DIR.chmod(0o700)
+    except OSError:
+        pass
+    for child in STAGING_DIR.iterdir():
+        if child.is_dir():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink(missing_ok=True)
+    if DB_PATH.exists():
+        DB_PATH.unlink()
+    with database_connection() as db:
+        db.execute("""
+            CREATE TABLE session_meta (key VARCHAR PRIMARY KEY, value VARCHAR NOT NULL);
+            CREATE TABLE source_files (
+                file_id UUID PRIMARY KEY, source_path VARCHAR NOT NULL, relative_path VARCHAR NOT NULL,
+                file_name VARCHAR NOT NULL, size_bytes UBIGINT NOT NULL, sha256 VARCHAR NOT NULL,
+                status VARCHAR NOT NULL, reporting_period DATE, platform_name VARCHAR,
+                discovered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE submissions (
+                submission_id UUID PRIMARY KEY, file_id UUID NOT NULL, reporting_period DATE NOT NULL,
+                platform_name VARCHAR NOT NULL, sha256 VARCHAR NOT NULL, source_rows UBIGINT NOT NULL,
+                accepted_rows UBIGINT NOT NULL, status VARCHAR NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE loans (
+                submission_id UUID NOT NULL, source_row_no UBIGINT NOT NULL, platform_name VARCHAR NOT NULL,
+                lender_id VARCHAR, lender_identity_no VARCHAR, lender_name VARCHAR, borrower_match_key VARCHAR, borrower_ref VARCHAR, borrower_name VARCHAR,
+                loan_id VARCHAR, contract_no VARCHAR, credit_grade VARCHAR, days_past_due BIGINT,
+                outstanding_amount DECIMAL(24,2), quality_code SMALLINT,
+                source_file VARCHAR NOT NULL, reporting_period DATE NOT NULL,
+                PRIMARY KEY (submission_id, source_row_no)
+            );
+            CREATE TABLE analysis_runs (
+                run_id UUID PRIMARY KEY, reporting_period DATE NOT NULL, status VARCHAR NOT NULL,
+                input_fingerprint VARCHAR NOT NULL, summary_json JSON, started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                completed_at TIMESTAMP
+            );
+            CREATE TABLE audit_events (
+                event_id UUID PRIMARY KEY, event_type VARCHAR NOT NULL, safe_details VARCHAR NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        db.execute("INSERT INTO session_meta VALUES ('schema_version', '1'), ('session_id', ?)", [str(uuid.uuid4())])
+    DB_PATH.chmod(0o600)
+    SESSION_INITIALIZED = True
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validate_xlsx_container(path: Path) -> None:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            entries = archive.infolist()
+            if len(entries) > 5000 or sum(entry.file_size for entry in entries) > 2 * 1024 * 1024 * 1024:
+                raise ValueError("Workbook melewati batas struktur atau ukuran hasil ekstrak.")
+            if any(entry.flag_bits & 0x1 for entry in entries):
+                raise ValueError("Workbook terenkripsi atau meminta password.")
+            if any((entry.compress_size == 0 and entry.file_size > 1024 * 1024)
+                   or (entry.compress_size and entry.file_size / entry.compress_size > 250) for entry in entries):
+                raise ValueError("Workbook memiliki rasio kompresi yang tidak diizinkan.")
+    except zipfile.BadZipFile as exc:
+        raise ValueError("File XLSX rusak atau tidak lengkap.") from exc
+
+
+def filename_hint(name: str) -> tuple[str | None, str | None]:
+    stem = Path(name).stem
+    match = re.match(r"^(?P<code>[^_]+)_(?P<month>[A-Za-z]{3})(?P<year>\d{2})(?:_|$)", stem)
+    if not match:
+        return None, None
+    month = MONTHS.get(match.group("month").upper())
+    if not month:
+        return match.group("code"), None
+    year = 2000 + int(match.group("year"))
+    return match.group("code"), date(year, month, 1).isoformat()
+
+
+def safe_candidate(path_text: str) -> dict[str, Any]:
+    path = Path(path_text).expanduser()
+    item: dict[str, Any] = {
+        "path": str(path), "relative_path": path.name, "file_name": path.name,
+        "size_bytes": 0, "sha256": None, "status": "error", "message": None,
+        "period_hint": None, "platform_hint": None,
+    }
+    try:
+        if path.name in TEMP_NAMES or path.name.startswith("~$") or path.name.startswith("."):
+            item.update(status="skipped", message="File sementara atau tersembunyi")
+            return item
+        if path.is_symlink():
+            item.update(status="skipped", message="Tautan simbolik dilewati")
+            return item
+        if not path.is_file():
+            item.update(status="unsupported", message="Bukan file CSV/XLSX")
+            return item
+        item["size_bytes"] = path.stat().st_size
+        if path.suffix.lower() not in SUPPORTED:
+            item.update(status="unsupported", message="Format tidak didukung")
+        elif item["size_bytes"] > MAX_FILE_BYTES:
+            item.update(status="error", message="Ukuran melebihi batas 500 MiB")
+        else:
+            if path.suffix.lower() == ".xlsx":
+                validate_xlsx_container(path)
+            code, period = filename_hint(path.name)
+            item.update(status="ready", platform_hint=code, period_hint=period)
+            stat_before = path.stat()
+            item["sha256"] = sha256_file(path)
+            stat_after = path.stat()
+            if (stat_before.st_size, stat_before.st_mtime_ns) != (stat_after.st_size, stat_after.st_mtime_ns):
+                item.update(status="error", message="File berubah saat pemindaian")
+                item["sha256"] = None
+        return item
+    except OSError:
+        item.update(status="error", message="File tidak dapat dibaca")
+        return item
+    except ValueError as exc:
+        item.update(status="error", message=str(exc)[:250])
+        return item
+
+
+def discover_paths(paths: list[str]) -> tuple[list[dict[str, Any]], int, int]:
+    found: list[dict[str, Any]] = []
+    dirs = 0
+    skipped = 0
+    seen: set[Path] = set()
+    for raw in paths:
+        root = Path(raw).expanduser()
+        try:
+            if root.is_symlink():
+                found.append(safe_candidate(str(root)))
+                skipped += 1
+            elif root.is_dir():
+                def inaccessible(error: OSError):
+                    nonlocal skipped
+                    found.append({"path": error.filename or str(root), "relative_path": Path(error.filename or str(root)).name,
+                                  "file_name": Path(error.filename or str(root)).name, "size_bytes": 0, "sha256": None,
+                                  "status": "error", "message": "Folder tidak dapat dibaca", "period_hint": None,
+                                  "platform_hint": None})
+                    skipped += 1
+
+                for current, directories, files in os.walk(root, followlinks=False, onerror=inaccessible):
+                    dirs += 1
+                    retained = []
+                    for name in directories:
+                        child = Path(current) / name
+                        if name.startswith(".") or child.is_symlink():
+                            found.append({"path": str(child), "relative_path": str(child.relative_to(root)), "file_name": name,
+                                          "size_bytes": 0, "sha256": None, "status": "skipped",
+                                          "message": "Folder tersembunyi atau tautan simbolik dilewati",
+                                          "period_hint": None, "platform_hint": None})
+                            skipped += 1
+                        else:
+                            retained.append(name)
+                    directories[:] = retained
+                    for name in files:
+                        path = Path(current) / name
+                        resolved = path.resolve(strict=False)
+                        if resolved in seen:
+                            continue
+                        seen.add(resolved)
+                        item = safe_candidate(str(path))
+                        try:
+                            item["relative_path"] = str(path.relative_to(root))
+                        except ValueError:
+                            pass
+                        if item["status"] in {"skipped", "unsupported", "error"}:
+                            skipped += 1
+                        found.append(item)
+            else:
+                resolved = root.resolve(strict=False)
+                if resolved not in seen:
+                    seen.add(resolved)
+                    item = safe_candidate(str(root))
+                    if item["status"] in {"skipped", "unsupported", "error"}:
+                        skipped += 1
+                    found.append(item)
+        except OSError:
+            found.append({"path": raw, "relative_path": Path(raw).name, "file_name": Path(raw).name, "size_bytes": 0,
+                          "sha256": None, "status": "error", "message": "Folder tidak dapat diperiksa",
+                          "period_hint": None, "platform_hint": None})
+            skipped += 1
+    hashes: set[str] = set()
+    for item in found:
+        digest = item.get("sha256")
+        if item["status"] == "ready" and digest:
+            if digest in hashes:
+                item.update(status="duplicate", message="Isi file duplikat di dalam pilihan ini")
+            hashes.add(digest)
+    return found, dirs, skipped
+
+
+class DiscoverRequest(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=2000)
+
+
+class ReviewRequest(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=2000)
+
+
+class CandidateMetadata(BaseModel):
+    path: str
+    reporting_period: date
+    platform_name: str = Field(min_length=1, max_length=120)
+
+    @field_validator("reporting_period")
+    @classmethod
+    def reporting_period_starts_month(cls, value: date) -> date:
+        if value.day != 1:
+            raise ValueError("Periode laporan harus memakai tanggal pertama pada bulan tersebut.")
+        return value
+
+    @field_validator("platform_name")
+    @classmethod
+    def platform_name_not_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Nama platform harus diisi.")
+        return value
+
+
+class CommitFile(CandidateMetadata):
+    expected_sha256: str = Field(min_length=64, max_length=64)
+
+
+class CommitRequest(BaseModel):
+    files: list[CommitFile] = Field(min_length=1, max_length=2000)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    if not SESSION_INITIALIZED:
+        initialize_session()
+    yield
+    with DB_LOCK:
+        try:
+            duckdb.connect(str(DB_PATH)).close()
+        except Exception:
+            pass
+
+
+app = FastAPI(title="Nominatif Analyst local service", docs_url=None, redoc_url=None, lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=["tauri://localhost", "http://tauri.localhost", "http://127.0.0.1:1420"],
+                   allow_methods=["GET", "POST"], allow_headers=["Content-Type", "X-Session-Token"])
+
+
+@app.middleware("http")
+async def protect_local_service(request: Request, call_next):
+    host = request.headers.get("host", "").split(":", 1)[0].strip("[]").lower()
+    if host not in {"127.0.0.1", "localhost"}:
+        return JSONResponse(status_code=400, content={"detail": "Host tidak diizinkan"})
+    origin = request.headers.get("origin")
+    if request.method != "OPTIONS":
+        if origin and origin not in {"tauri://localhost", "http://tauri.localhost", "http://127.0.0.1:1420"}:
+            return JSONResponse(status_code=403, content={"detail": "Origin tidak diizinkan"})
+        if request.url.path != "/api/v1/health" and (not TOKEN or not secrets.compare_digest(request.headers.get("x-session-token", ""), TOKEN)):
+            return JSONResponse(status_code=401, content={"detail": "Sesi lokal tidak sah"})
+    return await call_next(request)
+
+
+@app.get("/api/v1/health")
+def health():
+    return {"status": "ready", "instance_id": INSTANCE_ID}
+
+
+@app.get("/api/v1/session/status")
+def session_status():
+    usage = sum(p.stat().st_size for p in SESSION_DIR.glob("**/*") if p.is_file())
+    usage += sum(p.stat().st_size for p in STAGING_DIR.glob("**/*") if p.is_file())
+    return {"status": "ready", "storage": {"location": str(DATA_DIR), "used_bytes": usage,
+            "free_bytes": shutil.disk_usage(DATA_DIR).free}}
+
+
+@app.post("/api/v1/imports/discover")
+def imports_discover(payload: DiscoverRequest):
+    items, directories, skipped = discover_paths(payload.paths)
+    with DB_LOCK, database_connection() as db:
+        for item in items:
+            if item["status"] not in {"ready", "duplicate"}:
+                continue
+            duplicate = db.execute("SELECT 1 FROM submissions WHERE sha256 = ? LIMIT 1", [item["sha256"]]).fetchone()
+            if duplicate:
+                item["status"] = "duplicate"
+                item["message"] = "Isi file sama dengan submission sesi ini"
+            else:
+                item["message"] = "Siap diperiksa" if item["period_hint"] and item["platform_hint"] else "Perlu memilih platform dan periode"
+            db.execute("""INSERT INTO source_files VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, current_timestamp)
+                         ON CONFLICT(file_id) DO NOTHING""", [str(uuid.uuid4()), item["path"], item["relative_path"],
+                         item["file_name"], item["size_bytes"], item["sha256"] or "", item["status"],
+                         item["period_hint"], item["platform_hint"]])
+    return {"items": items, "scanned_directories": directories, "skipped": skipped}
+
+
+@app.post("/api/v1/imports/review")
+def imports_review(payload: ReviewRequest):
+    reviewed = []
+    for path_text in payload.paths:
+        item = safe_candidate(path_text)
+        result = {**item, "valid": False, "source_rows": 0, "accepted_rows": 0, "warnings": [], "errors": []}
+        if item["status"] == "ready":
+            try:
+                headers, rows = iter_source_rows(Path(path_text))
+                mapping = {HEADERS.get(str(name).strip()): i for i, name in enumerate(headers) if HEADERS.get(str(name).strip())}
+                missing = REQUIRED_HEADERS - set(mapping)
+                if missing:
+                    result["errors"].append("Kolom wajib tidak ditemukan: " + ", ".join(sorted(missing)))
+                else:
+                    for row_no, values in rows:
+                        if not any(str(value).strip() for value in values if value is not None):
+                            continue
+                        result["source_rows"] += 1
+                        result["accepted_rows"] += 1
+                        for field in ("outstanding_amount",):
+                            index = mapping.get(field)
+                            value = values[index] if index is not None and index < len(values) else None
+                            if value not in (None, "") and parse_number(str(value)) is None:
+                                if len(result["warnings"]) < 50:
+                                    result["warnings"].append({"row": row_no, "field": field, "reason": "Nilai tidak terbaca dan akan tetap kosong"})
+                        identity_index = mapping.get("borrower_identity_no")
+                        identity_value = values[identity_index] if identity_index is not None and identity_index < len(values) else None
+                        if isinstance(identity_value, (int, float)) and len(result["warnings"]) < 50:
+                            result["warnings"].append({"row": row_no, "field": "borrower_identity_no", "reason": "Identitas berupa angka; nol awal mungkin sudah hilang di workbook"})
+                    if not result["source_rows"]:
+                        result["errors"].append("Tidak ada baris data setelah header.")
+                result["valid"] = not result["errors"]
+            except Exception as exc:
+                result["errors"].append(str(exc)[:300])
+        else:
+            result["errors"].append(item["message"] or "File belum dapat dibaca.")
+        reviewed.append(result)
+    return {"accepted": sum(item["valid"] for item in reviewed), "items": reviewed,
+            "message": "Validasi selesai. Periksa cakupan dan peringatan sebelum impor."}
+
+
+def iter_source_rows(path: Path):
+    def header_matches(row):
+        mapped = {HEADERS.get(str(value).strip()) for value in row}
+        return REQUIRED_HEADERS.issubset(mapped)
+
+    if path.suffix.lower() == ".csv":
+        import csv
+        with path.open("rb") as raw:
+            sample = raw.read(65536)
+            encoding = "utf-8-sig"
+            try:
+                sample.decode(encoding)
+            except UnicodeDecodeError:
+                encoding = "cp1252"
+        try:
+            dialect = csv.Sniffer().sniff(sample.decode(encoding, errors="replace"), delimiters=",;\t|")
+        except csv.Error:
+            dialect = csv.excel
+        header, header_row = [], 0
+        with path.open("r", encoding=encoding, newline="") as text:
+            reader = csv.reader(text, dialect)
+            for number, row in enumerate(reader, start=1):
+                if header_matches(row):
+                    header, header_row = row, number
+                    break
+                if number >= 20:
+                    break
+            if not header:
+                raise ValueError("Header nominatif yang diwajibkan tidak ditemukan dalam 20 baris pertama.")
+
+        def csv_data_rows():
+            with path.open("r", encoding=encoding, newline="") as text:
+                for number, row in enumerate(csv.reader(text, dialect), start=1):
+                    if number > header_row:
+                        yield number, row
+
+        return header, csv_data_rows()
+    elif path.suffix.lower() == ".xlsx":
+        from openpyxl import load_workbook
+        workbook = load_workbook(path, read_only=True, data_only=True)
+        sheet = next((workbook[name] for name in workbook.sheetnames if "outstanding" in name.casefold() or "pendanaan" in name.casefold()), workbook.active)
+        header, header_row = [], 0
+        for number, row in enumerate(sheet.iter_rows(values_only=True), start=1):
+            values = [str(value or "") for value in row]
+            if header_matches(values):
+                header, header_row = values, number
+                break
+        if not header:
+            workbook.close()
+            raise ValueError("Header nominatif yang diwajibkan tidak ditemukan dalam 20 baris pertama.")
+        workbook.close()
+
+        def xlsx_data_rows():
+            book = load_workbook(path, read_only=True, data_only=True)
+            selected = next((book[name] for name in book.sheetnames if "outstanding" in name.casefold() or "pendanaan" in name.casefold()), book.active)
+            try:
+                for number, row in enumerate(selected.iter_rows(values_only=True), start=1):
+                    if number > header_row:
+                        yield number, [value if value is not None else "" for value in row]
+            finally:
+                book.close()
+
+        return header, xlsx_data_rows()
+    else:
+        raise ValueError("Format tidak didukung")
+
+
+def parse_number(value: str | None) -> Decimal | None:
+    if not value or not str(value).strip():
+        return None
+    value = str(value).strip().replace(" ", "")
+    if "," in value and "." in value:
+        value = value.replace(".", "").replace(",", ".") if value.rfind(",") > value.rfind(".") else value.replace(",", "")
+    elif "," in value:
+        value = value.replace(",", "") if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+", value) else value.replace(",", ".")
+    elif "." in value and re.fullmatch(r"[+-]?\d{1,3}(?:\.\d{3})+", value):
+        value = value.replace(".", "")
+    try:
+        parsed = Decimal(value)
+        return parsed if parsed.is_finite() else None
+    except InvalidOperation:
+        return None
+
+
+def borrower_identity_hash(identity: str | None, birth_date: str | None) -> tuple[str | None, str | None]:
+    value = str(identity or "").strip()
+    if not re.fullmatch(r"[0-9]{16}", value) or value[:6] == "000000":
+        return None, None
+    raw_day, month, year = int(value[6:8]), int(value[8:10]), int(value[10:12])
+    day = raw_day - 40 if 41 <= raw_day <= 71 else raw_day if 1 <= raw_day <= 31 else 0
+    if not day or not 1 <= month <= 12 or day > calendar.monthrange(2000 + year, month)[1]:
+        return None, None
+    if birth_date:
+        try:
+            born = date.fromisoformat(birth_date[:10])
+        except ValueError:
+            return None, None
+        if (born.day, born.month, born.year % 100) != (day, month, year):
+            return None, None
+    return hmac.new(MATCH_KEY, value.encode("ascii"), hashlib.sha256).hexdigest(), f"••••{value[-4:]}"
+
+
+@app.post("/api/v1/imports/commit")
+def imports_commit(payload: CommitRequest):
+    results = []
+    affected_periods: set[date] = set()
+    batch_hashes: set[str] = set()
+    for meta in payload.files:
+        item = safe_candidate(meta.path)
+        if item["status"] != "ready":
+            results.append({"file_name": Path(meta.path).name, "status": "failed", "message": item["message"]})
+            continue
+        source = Path(meta.path)
+        stat_before = source.stat()
+        try:
+            if item["sha256"] != meta.expected_sha256:
+                raise ValueError("File berubah sejak tahap pemeriksaan. Pindai dan validasi ulang sebelum impor.")
+            headers, rows = iter_source_rows(source)
+            mapping = {HEADERS.get(str(name).strip()): i for i, name in enumerate(headers) if HEADERS.get(str(name).strip())}
+            missing = REQUIRED_HEADERS - set(mapping)
+            if missing:
+                raise ValueError("Kolom wajib tidak ditemukan: " + ", ".join(sorted(missing)))
+            file_id, submission_id = str(uuid.uuid4()), str(uuid.uuid4())
+            digest = item["sha256"]
+            if digest in batch_hashes:
+                raise ValueError("Isi file duplikat di dalam batch. Pilih salah satu file atau tinjau ulang sumbernya.")
+            with DB_LOCK, database_connection() as db:
+                if db.execute("SELECT 1 FROM submissions WHERE sha256=? LIMIT 1", [digest]).fetchone():
+                    raise ValueError("Isi file sudah diimpor dalam sesi ini.")
+                db.execute("BEGIN TRANSACTION")
+                try:
+                    count = 0
+                    source_rows = 0
+                    batch = []
+                    for row_no, values in rows:
+                        if not any(str(value).strip() for value in values if value is not None):
+                            continue
+                        source_rows += 1
+                        def val(key: str):
+                            index = mapping.get(key)
+                            return str(values[index]).strip() if index is not None and index < len(values) and values[index] not in (None, "") else None
+                        amount = parse_number(val("outstanding_amount"))
+                        dpd = parse_number(val("days_past_due"))
+                        kol = parse_number(val("quality_code"))
+                        match_key, borrower_ref = borrower_identity_hash(val("borrower_identity_no"), val("borrower_birth_date"))
+                        batch.append((submission_id, row_no, meta.platform_name.strip(), val("lender_id"), val("lender_identity_no"), val("lender_name"),
+                            match_key, borrower_ref, val("borrower_name"), val("loan_id"), val("contract_no"),
+                            val("credit_grade"), int(dpd) if dpd is not None and dpd == dpd.to_integral_value() else None,
+                            amount, int(kol) if kol is not None and kol in (1, 2, 3, 4, 5) else None, source.name, meta.reporting_period))
+                        if len(batch) >= 10_000:
+                            db.executemany("INSERT INTO loans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", batch)
+                            count += len(batch)
+                            batch.clear()
+                    if batch:
+                        db.executemany("INSERT INTO loans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", batch)
+                        count += len(batch)
+                    stat_after = source.stat()
+                    if (stat_before.st_size, stat_before.st_mtime_ns) != (stat_after.st_size, stat_after.st_mtime_ns):
+                        raise ValueError("File berubah saat proses impor. Pindai ulang file sebelum melanjutkan.")
+                    if not count:
+                        raise ValueError("Tidak ada baris data yang dapat diimpor.")
+                    db.execute("INSERT INTO source_files VALUES (?, ?, ?, ?, ?, ?, 'ready', ?, ?, current_timestamp)",
+                        [file_id, str(source), source.name, source.name, stat_after.st_size, digest, meta.reporting_period, meta.platform_name.strip()])
+                    db.execute("INSERT INTO submissions VALUES (?, ?, ?, ?, ?, ?, ?, 'committed', current_timestamp)",
+                        [submission_id, file_id, meta.reporting_period, meta.platform_name.strip(), digest, source_rows, count])
+                    db.execute("INSERT INTO audit_events VALUES (?, 'import_committed', ?, current_timestamp)",
+                        [str(uuid.uuid4()), json.dumps({"file_name": source.name, "rows": count, "period": meta.reporting_period.isoformat()})])
+                    db.execute("COMMIT")
+                except Exception:
+                    db.execute("ROLLBACK")
+                    raise
+            results.append({"file_name": source.name, "status": "committed", "rows": count, "submission_id": submission_id})
+            batch_hashes.add(digest)
+            affected_periods.add(meta.reporting_period.replace(day=1))
+        except Exception as exc:
+            results.append({"file_name": source.name, "status": "failed", "message": str(exc)[:300]})
+    for period in sorted(affected_periods):
+        run_analysis(period)
+    return {"items": results, "committed": sum(item["status"] == "committed" for item in results),
+            "failed": sum(item["status"] == "failed" for item in results),
+            "analysis_periods": [period.isoformat() for period in sorted(affected_periods)]}
+
+
+def run_analysis(reporting_period: date) -> dict[str, Any]:
+    with DB_LOCK, database_connection() as db:
+        input_fingerprint = db.execute("""SELECT md5(string_agg(sha256, '|' ORDER BY platform_name, sha256))
+            FROM submissions WHERE reporting_period = ? AND status = 'committed'""", [reporting_period]).fetchone()[0] or hashlib.sha256(b"").hexdigest()
+        existing = db.execute("SELECT run_id, summary_json FROM analysis_runs WHERE reporting_period=? AND input_fingerprint=? AND status='completed'", [reporting_period, input_fingerprint]).fetchone()
+        if existing:
+            return {"run_id": str(existing[0]), "reused": True}
+        run_id = str(uuid.uuid4())
+        db.execute("INSERT INTO analysis_runs(run_id, reporting_period, status, input_fingerprint) VALUES (?, ?, 'running', ?)",
+                   [run_id, reporting_period, input_fingerprint])
+        rows = db.execute("""SELECT platform_name, count(*), sum(outstanding_amount),
+            sum(CASE WHEN days_past_due > 90 THEN outstanding_amount ELSE 0 END),
+            sum(CASE WHEN quality_code IN (3,4,5) THEN outstanding_amount ELSE 0 END),
+            sum(CASE WHEN quality_code IN (1,2,3,4,5) THEN outstanding_amount ELSE 0 END)
+            FROM loans WHERE reporting_period=? GROUP BY platform_name""", [reporting_period]).fetchall()
+        summary = [{"platform_name": name, "loan_rows": count, "outstanding_amount": str(total) if total is not None else None,
+                    "twp90_amount": str(twp) if twp is not None else None, "npf_gross_amount": str(npf) if npf is not None else None,
+                    "valid_kol_outstanding": str(valid) if valid is not None else None} for name, count, total, twp, npf, valid in rows]
+        db.execute("UPDATE analysis_runs SET status='completed', summary_json=?, completed_at=current_timestamp WHERE run_id=?",
+                   [json.dumps(summary), run_id])
+        db.execute("INSERT INTO audit_events VALUES (?, 'analysis_completed', ?, current_timestamp)",
+                   [str(uuid.uuid4()), json.dumps({"period": reporting_period.isoformat(), "run_id": run_id})])
+    return {"run_id": run_id, "reused": False}
+
+
+@app.get("/api/v1/dashboard/summary")
+def dashboard_summary(reporting_period: date):
+    with DB_LOCK, database_connection() as db:
+        rows = db.execute("""SELECT platform_name, count(*) AS loan_rows,
+            sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0) AS outstanding,
+            sum(CASE WHEN days_past_due > 90 THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0) AS twp90,
+            sum(CASE WHEN quality_code IN (3,4,5) THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0) AS npf,
+            sum(CASE WHEN quality_code IN (1,2,3,4,5) THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0) AS valid_kol,
+            count(*) FILTER (WHERE days_past_due IS NULL) AS missing_dpd,
+            count(*) FILTER (WHERE quality_code IS NULL) AS missing_kol,
+            count(*) FILTER (WHERE outstanding_amount IS NULL) AS missing_amount,
+            count(*) FILTER (WHERE outstanding_amount < 0) AS negative_amount
+            FROM loans WHERE reporting_period = ? GROUP BY platform_name ORDER BY platform_name""", [reporting_period]).fetchall()
+    platforms = []
+    for name, count, outstanding, twp90, npf, valid_kol, missing_dpd, missing_kol, missing_amount, negative_amount in rows:
+        platforms.append({"platform_name": name, "loan_rows": count, "outstanding_amount": float(outstanding or 0),
+            "twp90_amount": float(twp90 or 0), "twp90_percent": float(twp90 / outstanding * 100) if outstanding else None,
+            "npf_gross_amount": float(npf or 0), "npf_valid_outstanding": float(valid_kol or 0),
+            "npf_gross_percent": float(npf / valid_kol * 100) if valid_kol else None,
+            "missing_dpd_rows": missing_dpd, "missing_kol_rows": missing_kol,
+            "missing_amount_rows": missing_amount, "negative_amount_rows": negative_amount})
+    return {"reporting_period": reporting_period.isoformat(), "platforms": platforms}
+
+
+@app.get("/api/v1/dashboard/borrower-exposures")
+def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0, search: str = "", criterion: str = "all"):
+    limit = min(max(limit, 1), 200)
+    criteria = {
+        "platforms_gt3": "b.positive_platforms>3",
+        "outstanding_gt_100m": "b.total_amount>100000000",
+        "kol_3_5": "b.has_bad_kol",
+        "quality_different": "k.code_count>1",
+        "within_platform_difference": "b.within_difference",
+        "across_platform_difference": "b.quality_platforms>1 AND k.code_count>1",
+    }
+    predicates = []
+    params: list[Any] = [reporting_period, reporting_period]
+    if criterion in criteria:
+        predicates.append(criteria[criterion])
+    elif criterion != "all":
+        raise HTTPException(status_code=422, detail="Filter borrower tidak dikenal.")
+    query = search.strip().casefold()[:100]
+    if query:
+        predicates.append("(lower(coalesce(b.borrower_name,'')) LIKE ? OR lower(coalesce(b.borrower_ref,'')) LIKE ? OR EXISTS (SELECT 1 FROM loans x WHERE x.borrower_match_key=b.match_key AND x.reporting_period=? AND lower(x.platform_name) LIKE ?))")
+        params.extend([f"%{query}%", f"%{query}%", reporting_period, f"%{query}%"])
+    filter_sql = " AND " + " AND ".join(predicates) if predicates else ""
+    with DB_LOCK, database_connection() as db:
+        base_query = """WITH borrower_platform AS (
+            SELECT borrower_match_key AS match_key, platform_name, min(borrower_ref) AS borrower_ref, min(borrower_name) AS borrower_name,
+                sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0) AS amount,
+                count(*) AS loan_count, bool_or(quality_code IN (3,4,5)) AS has_bad_kol,
+                count(DISTINCT quality_code) AS kol_count,
+                list_sort(list_distinct(list(quality_code) FILTER (WHERE quality_code IS NOT NULL))) AS quality_codes
+            FROM loans WHERE reporting_period=? AND borrower_match_key IS NOT NULL
+            GROUP BY borrower_match_key, platform_name
+        ), borrower_summary AS (
+            SELECT match_key, min(borrower_ref) AS borrower_ref, min(borrower_name) AS borrower_name, sum(amount) AS total_amount,
+                count(*) FILTER (WHERE coalesce(amount,0)>0) AS positive_platforms,
+                bool_or(has_bad_kol) AS has_bad_kol, sum(kol_count) AS per_platform_kol_count,
+                bool_or(kol_count>1) AS within_difference,
+                count(*) FILTER (WHERE quality_codes IS NOT NULL AND len(quality_codes)>0) AS quality_platforms,
+                list(struct_pack(platform_name := platform_name, amount := amount, loan_count := loan_count, quality_codes := quality_codes)) AS platforms
+            FROM borrower_platform GROUP BY match_key
+        ), distinct_kols AS (
+            SELECT borrower_match_key AS match_key, count(DISTINCT quality_code) AS code_count
+            FROM loans WHERE reporting_period=? AND borrower_match_key IS NOT NULL
+            GROUP BY borrower_match_key
+        ) SELECT b.match_key, b.borrower_name, b.total_amount, b.positive_platforms, b.has_bad_kol,
+            k.code_count, b.platforms, b.borrower_ref, b.within_difference, b.quality_platforms FROM borrower_summary b JOIN distinct_kols k USING(match_key)
+        WHERE (b.positive_platforms>3 OR b.total_amount>100000000 OR b.has_bad_kol OR (b.per_platform_kol_count>0 AND k.code_count>1))"""
+        filtered_query = base_query + filter_sql
+        total = db.execute(f"SELECT count(*) FROM ({filtered_query}) q", params).fetchone()[0]
+        rows = db.execute(filtered_query + " ORDER BY b.total_amount DESC LIMIT ? OFFSET ?",
+                          [*params, limit, offset]).fetchall()
+        missing_identity_rows = db.execute("SELECT count(*) FROM loans WHERE reporting_period=? AND borrower_match_key IS NULL", [reporting_period]).fetchone()[0]
+    items = []
+    for match_key, borrower_name, amount, platforms_count, has_bad, code_count, platform_rows, borrower_ref, within_sql, quality_platforms in rows:
+        sets = [set(str(code) for code in (item["quality_codes"] or [])) for item in platform_rows]
+        within_difference = bool(within_sql)
+        across_difference = any(a != b for i, left in enumerate(sets) for right in sets[i + 1:] if left and right for a in left for b in right)
+        quality_difference = within_difference or across_difference
+        platform_items = [{"platform_name": row["platform_name"], "outstanding_amount": float(row["amount"] or 0),
+                           "loan_count": row["loan_count"], "quality_codes": row["quality_codes"] or []} for row in platform_rows]
+        items.append({"borrower_key": match_key, "borrower_ref": borrower_ref or "Tidak dapat dicocokkan", "borrower_name": borrower_name,
+            "total_outstanding": float(amount or 0), "platform_count": platforms_count, "has_kol_3_5": bool(has_bad),
+            "has_quality_variation": quality_difference, "within_platform_difference": within_difference,
+            "across_platform_difference": across_difference,
+            "criteria_flags": {"platforms_gt3": platforms_count > 3, "outstanding_gt_100m": (amount or 0) > 100000000,
+                               "kol_3_5": bool(has_bad), "quality_different": quality_difference,
+                               "within_platform_difference": within_difference,
+                               "across_platform_difference": across_difference},
+            "platforms": platform_items})
+    return {"reporting_period": reporting_period.isoformat(), "items": items, "total": total,
+            "missing_identity_rows": missing_identity_rows, "status": "complete"}
+
+
+@app.get("/api/v1/dashboard/lender-kol-distribution")
+def lender_kol_distribution(reporting_period: date):
+    with DB_LOCK, database_connection() as db:
+        platform_totals = {row[0]: row[1] for row in db.execute("""SELECT platform_name, sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0)
+            FROM loans WHERE reporting_period=? GROUP BY platform_name""", [reporting_period]).fetchall()}
+        lender_borrower_counts = {(row[0], row[1]): row[2] for row in db.execute("""WITH keyed AS (
+            SELECT platform_name, borrower_match_key, CASE WHEN nullif(trim(lender_id),'') IS NOT NULL THEN 'id:' || trim(lender_id)
+                WHEN nullif(trim(lender_identity_no),'') IS NOT NULL THEN 'identity:' || trim(lender_identity_no)
+                WHEN nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NOT NULL
+                    THEN 'name:' || regexp_replace(lower(trim(lender_name)),'[^[:alnum:]]','','g')
+                ELSE 'unassigned' END AS lender_key
+            FROM loans WHERE reporting_period=?
+        ) SELECT platform_name, lender_key, count(DISTINCT borrower_match_key) FROM keyed GROUP BY platform_name, lender_key""",
+            [reporting_period]).fetchall()}
+        rows = db.execute("""WITH keyed AS (
+            SELECT l.*, CASE WHEN nullif(trim(l.lender_id),'') IS NOT NULL THEN 'id:' || trim(l.lender_id)
+                WHEN nullif(trim(l.lender_identity_no),'') IS NOT NULL THEN 'identity:' || trim(l.lender_identity_no)
+                WHEN nullif(regexp_replace(lower(trim(coalesce(l.lender_name,''))),'[^[:alnum:]]','','g'),'') IS NOT NULL
+                    THEN 'name:' || regexp_replace(lower(trim(l.lender_name)),'[^[:alnum:]]','','g')
+                ELSE 'unassigned' END AS lender_key,
+                CASE WHEN nullif(trim(l.lender_id),'') IS NOT NULL THEN 'id'
+                    WHEN nullif(trim(l.lender_identity_no),'') IS NOT NULL THEN 'identity'
+                    WHEN nullif(regexp_replace(lower(trim(coalesce(l.lender_name,''))),'[^[:alnum:]]','','g'),'') IS NOT NULL THEN 'name'
+                    ELSE 'unassigned' END AS key_type
+            FROM loans l WHERE l.reporting_period=?
+        ) SELECT platform_name, lender_key, lender_id, lender_name, key_type, quality_code,
+            sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0), count(*), count(DISTINCT borrower_match_key)
+            FROM keyed GROUP BY platform_name, lender_key, lender_id, lender_name, key_type, quality_code
+            ORDER BY platform_name, lender_name, lender_key, quality_code""", [reporting_period]).fetchall()
+        coverage = db.execute("""SELECT count(*) FILTER (WHERE nullif(trim(lender_id),'') IS NULL
+                AND nullif(trim(lender_identity_no),'') IS NULL
+                AND nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NULL) AS missing_lender_rows,
+            coalesce(sum(outstanding_amount) FILTER (WHERE nullif(trim(lender_id),'') IS NULL
+                AND nullif(trim(lender_identity_no),'') IS NULL
+                AND nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NULL),0) AS unassigned_outstanding,
+            count(*) FILTER (WHERE outstanding_amount IS NULL) AS missing_outstanding_rows
+            FROM loans WHERE reporting_period=?""", [reporting_period]).fetchone()
+    result: dict[tuple[str, str], dict[str, Any]] = {}
+    for platform, key, lender_id, lender_name, key_type, kol, amount, loans_count, borrowers in rows:
+        platform_total = platform_totals.get(platform) or 0
+        label = lender_name or lender_id or "Pemberi dana tidak tercantum"
+        group_key = (platform, key)
+        opaque_ref = hmac.new(MATCH_KEY, f"{platform}\0{key}".encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+        entry = result.setdefault(group_key, {"platform_name": platform, "lender_ref": opaque_ref, "_lender_key": key, "lender_name": label,
+            "lender_key_type": key_type, "outstanding_amount": 0.0, "platform_outstanding": float(platform_total),
+            "loan_count": 0, "borrower_count": 0, "_quality": {}})
+        value = float(amount or 0)
+        entry["outstanding_amount"] += value
+        entry["loan_count"] += loans_count
+        code = str(kol) if kol is not None else None
+        quality = entry["_quality"].setdefault(code, {"code": code, "outstanding_amount": 0.0, "loan_count": 0, "borrower_count": 0})
+        quality["outstanding_amount"] += value
+        quality["loan_count"] += loans_count
+        quality["borrower_count"] += borrowers
+    items = list(result.values())
+    for item in items:
+        item["lender_count"] = sum(1 for other in items if other["platform_name"] == item["platform_name"])
+        item["lender_share_percent"] = item["outstanding_amount"] / item["platform_outstanding"] * 100 if item["platform_outstanding"] else None
+        item["quality_codes"] = [{**quality, "outstanding_share_percent": quality["outstanding_amount"] / item["outstanding_amount"] * 100 if item["outstanding_amount"] else None}
+                                 for quality in item.pop("_quality").values()]
+        item["borrower_count"] = lender_borrower_counts.get((item["platform_name"], item.pop("_lender_key")), 0)
+    return {"status": "complete", "reporting_period": reporting_period.isoformat(), "items": items,
+            "coverage": {"missing_lender_rows": coverage[0], "unassigned_outstanding": float(coverage[1]),
+                         "missing_outstanding_rows": coverage[2]}}
+
+
+def run() -> None:
+    initialize_session()
+    port = int(os.environ.get("NOMINATIF_PORT", "0"))
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", port))
+    listener.listen(2048)
+    port = listener.getsockname()[1]
+    print(json.dumps({"port": port, "instance_id": INSTANCE_ID}), flush=True)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, access_log=False, log_level="warning"))
+    server.run(sockets=[listener])
+
+
+if __name__ == "__main__":
+    run()
