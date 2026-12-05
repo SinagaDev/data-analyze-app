@@ -17,7 +17,7 @@
   let dashboardMonth = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`
   type Summary = { reporting_period: string; platforms: { platform_name: string; loan_rows: number; outstanding_amount: number | null; twp90_amount: number | null; twp90_percent: number | null; npf_gross_amount: number | null; npf_valid_outstanding: number | null; npf_gross_percent: number | null; missing_dpd_rows: number; missing_kol_rows: number; missing_amount_rows: number; negative_amount_rows: number }[] }
   let dashboard: Summary | null = null
-  type Lender = { platform_name: string; lender_ref: string; lender_name: string; lender_key_type: string; outstanding_amount: number; platform_outstanding: number; lender_share_percent: number | null; loan_count: number; borrower_count: number; quality_codes: { code: string | null; outstanding_amount: number; outstanding_share_percent: number | null; loan_count: number }[] }
+  type Lender = { platform_name: string; lender_ref: string; lender_name: string; lender_key_type: string; grouped_count?: number; outstanding_amount: number; platform_outstanding: number; lender_share_percent: number | null; loan_count: number; borrower_count: number; quality_codes: { code: string | null; outstanding_amount: number; outstanding_share_percent: number | null; loan_count: number }[] }
   type Borrower = { borrower_key: string; borrower_ref: string; borrower_name: string; total_outstanding: number | null; platform_count: number; criteria_flags: { platforms_gt3: boolean; outstanding_gt_100m: boolean; kol_3_5: boolean; quality_different: boolean; within_platform_difference: boolean; across_platform_difference: boolean }; within_platform_difference: boolean; across_platform_difference: boolean; platforms: { platform_name: string; outstanding_amount: number | null; quality_codes: number[] }[] }
   let lenders: Lender[] = []
   let borrowers: Borrower[] = []
@@ -143,14 +143,14 @@
       const scope = `&platforms_json=${encodeURIComponent(JSON.stringify(scopeSelection))}`
       const [summary, lenderResult, borrowerResult, history] = await Promise.all([
         scopeSelection.length ? api<Summary>(`/dashboard/summary?${period}${scope}`) : Promise.resolve(all),
-        api<{ items: Lender[] }>(`/dashboard/lender-kol-distribution?${period}${scope}`),
+        api<{ display_items: Lender[] }>(`/dashboard/lender-kol-distribution?${period}${scope}`),
         loadBorrowers(month, scopeSelection, offset, search, criterion),
         api<{ items: { status: string; completed_at: string | null }[] }>(`/analysis-runs?${period}${scope}`),
       ])
       if (request !== dashboardRequest) return
       availablePlatforms = all.platforms.map(item => item.platform_name)
       dashboard = summary
-      lenders = lenderResult.items
+      lenders = lenderResult.display_items
       borrowers = borrowerResult.items
       borrowerTotal = borrowerResult.total
       missingIdentityRows = borrowerResult.missing_identity_rows
@@ -409,7 +409,7 @@
 
     <section class="analysis-section"><div class="section-heading"><div><div class="eyebrow">SKENARIO 2</div><h2>Porsi pemberi dana & kualitas pendanaan</h2></div><span>{dashboardMonth}</span></div>
       {#if lenders.length}<div class="table-wrap"><table><thead><tr><th>Platform</th><th>Pemberi dana</th><th>Porsi platform</th><th>Outstanding</th><th>KOL 1–5 dan tidak terklasifikasi</th><th>Pinjaman / borrower</th></tr></thead><tbody>
-        {#each lenders as lender (`${lender.platform_name}:${lender.lender_ref}`)}<tr><td>{lender.platform_name}</td><td><strong>{lender.lender_name}</strong><small>{lender.lender_key_type === 'identity' ? 'Dikelompokkan menurut nomor identitas lender' : lender.lender_key_type === 'name' ? 'Fallback nama ternormalisasi; dapat ambigu' : lender.lender_key_type === 'unassigned' ? 'Lender tidak teridentifikasi' : 'ID lender'}</small></td><td>{lender.lender_share_percent == null ? 'N/A' : `${lender.lender_share_percent.toFixed(2)}%`}</td><td>Rp {lender.outstanding_amount.toLocaleString('id-ID')}</td><td>{#each lender.quality_codes as quality, i (`${quality.code}-${i}`)}<span class="kol-chip">KOL {quality.code ?? 'Tidak diketahui'} · {quality.outstanding_share_percent == null ? 'N/A' : `${quality.outstanding_share_percent.toFixed(1)}%`}</span>{/each}</td><td>{lender.loan_count} / {lender.borrower_count}</td></tr>{/each}
+        {#each lenders as lender (`${lender.platform_name}:${lender.lender_ref}`)}<tr><td>{lender.platform_name}</td><td><strong>{lender.lender_name}</strong><small>{lender.lender_key_type === 'grouped' ? `${lender.grouped_count} lender dengan porsi masing-masing ≤1%` : lender.lender_key_type === 'identity' ? 'Dikelompokkan menurut nomor identitas lender' : lender.lender_key_type === 'name' ? 'Fallback nama ternormalisasi; dapat ambigu' : lender.lender_key_type === 'unassigned' ? 'Lender tidak teridentifikasi' : 'ID lender'}</small></td><td>{lender.lender_share_percent == null ? 'N/A' : `${lender.lender_share_percent.toFixed(2)}%`}</td><td>Rp {lender.outstanding_amount.toLocaleString('id-ID')}</td><td>{#each lender.quality_codes as quality, i (`${quality.code}-${i}`)}<span class="kol-chip">KOL {quality.code ?? 'Tidak diketahui'} · {quality.outstanding_share_percent == null ? 'N/A' : `${quality.outstanding_share_percent.toFixed(1)}%`}</span>{/each}</td><td>{lender.loan_count} / {lender.borrower_count}</td></tr>{/each}
       </tbody></table></div>{:else}<p class="empty-inline">Belum ada data lender pada periode ini.</p>{/if}
     </section>
 

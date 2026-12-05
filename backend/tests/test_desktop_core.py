@@ -322,6 +322,23 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertEqual(result['items'][0]['source_row_no'], 2)
         self.assertEqual(main.borrower_loans(date(2026, 11, 1), key)['total'], 0)
 
+    def test_many_lenders_group_small_shares_without_double_counting_borrowers(self):
+        from uuid import uuid4
+        rows = []
+        for i in range(51):
+            rows.append((str(uuid4()), 1, 'A', f'id{i}', None, f'Lender {i}', 'borrower', '••••0001', 'Borrower',
+                         None, None, None, 0, 10000 if i == 0 else 1, 1, 'fixture.csv', date(2026, 10, 1)))
+        with main.database_connection() as db:
+            db.executemany('INSERT INTO loans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', rows)
+        result = main.lender_kol_distribution(date(2026, 10, 1))
+        self.assertEqual(len(result['items']), 51)
+        self.assertEqual(len(result['display_items']), 2)
+        others = next(item for item in result['display_items'] if item['lender_key_type'] == 'grouped')
+        self.assertEqual(others['grouped_count'], 50)
+        self.assertEqual(others['outstanding_amount'], 50)
+        self.assertEqual(others['borrower_count'], 1)
+        self.assertEqual(others['loan_count'], 50)
+
 
 if __name__ == '__main__':
     unittest.main()

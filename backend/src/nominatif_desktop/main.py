@@ -1004,6 +1004,11 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
 
 @app.get("/api/v1/dashboard/lender-kol-distribution")
 def lender_kol_distribution(reporting_period: date, platforms_json: str = ""):
+    with DB_LOCK:
+        return _lender_kol_distribution(reporting_period, platforms_json)
+
+
+def _lender_kol_distribution(reporting_period: date, platforms_json: str):
     names = selected_platforms(platforms_json)
     scope_params = [reporting_period, bool(names), names]
     with DB_LOCK, database_connection() as db:
@@ -1036,7 +1041,7 @@ def lender_kol_distribution(reporting_period: date, platforms_json: str = ""):
         coverage = db.execute("""SELECT count(*) FILTER (WHERE nullif(trim(lender_id),'') IS NULL
                 AND nullif(trim(lender_identity_no),'') IS NULL
                 AND nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NULL) AS missing_lender_rows,
-            coalesce(sum(outstanding_amount) FILTER (WHERE nullif(trim(lender_id),'') IS NULL
+            coalesce(sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0 AND nullif(trim(lender_id),'') IS NULL
                 AND nullif(trim(lender_identity_no),'') IS NULL
                 AND nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NULL),0) AS unassigned_outstanding,
             count(*) FILTER (WHERE outstanding_amount IS NULL) AS missing_outstanding_rows
@@ -1067,8 +1072,50 @@ def lender_kol_distribution(reporting_period: date, platforms_json: str = ""):
         item["lender_share_percent"] = item["outstanding_amount"] / item["platform_outstanding"] * 100 if item["platform_outstanding"] else None
         item["quality_codes"] = [{**quality, "outstanding_share_percent": quality["outstanding_amount"] / item["outstanding_amount"] * 100 if item["outstanding_amount"] else None}
                                  for quality in item.pop("_quality").values()]
-        item["borrower_count"] = lender_borrower_counts.get((item["platform_name"], item.pop("_lender_key")), 0)
-    return {"status": "complete", "reporting_period": reporting_period.isoformat(), "items": items,
+        item["borrower_count"] = lender_borrower_counts.get((item["platform_name"], item["_lender_key"]), 0)
+    display_items = []
+    platform_groups: dict[str, list[dict[str, Any]]] = {}
+    for item in items:
+        platform_groups.setdefault(item["platform_name"], []).append(item)
+    for platform, group in platform_groups.items():
+        if len(group) <= 50:
+            display_items.extend(group)
+            continue
+        visible = [item for item in group if (item["lender_share_percent"] or 0) > 1]
+        others = [item for item in group if (item["lender_share_percent"] or 0) <= 1]
+        display_items.extend(visible)
+        if not others:
+            continue
+        keys = [item["_lender_key"] for item in others]
+        with DB_LOCK, database_connection() as db:
+            borrower_count = db.execute("""WITH keyed AS (
+                SELECT borrower_match_key, CASE WHEN nullif(trim(lender_id),'') IS NOT NULL THEN 'id:' || trim(lender_id)
+                    WHEN nullif(trim(lender_identity_no),'') IS NOT NULL THEN 'identity:' || trim(lender_identity_no)
+                    WHEN nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NOT NULL
+                        THEN 'name:' || regexp_replace(lower(trim(lender_name)),'[^[:alnum:]]','','g')
+                    ELSE 'unassigned' END AS lender_key
+                FROM loans WHERE reporting_period=? AND platform_name=?
+                ) SELECT count(DISTINCT borrower_match_key) FROM keyed WHERE lender_key IN (SELECT UNNEST(?::VARCHAR[]))""",
+                [reporting_period, platform, keys]).fetchone()[0]
+        amount = sum(item["outstanding_amount"] for item in others)
+        total = others[0]["platform_outstanding"]
+        qualities: dict[str | None, dict[str, Any]] = {}
+        for item in others:
+            for quality in item["quality_codes"]:
+                entry = qualities.setdefault(quality["code"], {"code": quality["code"], "outstanding_amount": 0.0, "loan_count": 0})
+                entry["outstanding_amount"] += quality["outstanding_amount"]
+                entry["loan_count"] += quality["loan_count"]
+        for quality in qualities.values():
+            quality["outstanding_share_percent"] = quality["outstanding_amount"] / amount * 100 if amount else None
+        display_items.append({"platform_name": platform, "lender_ref": "other", "lender_name": "Lender lainnya",
+            "lender_key_type": "grouped", "grouped_count": len(others), "lender_count": len(group),
+            "outstanding_amount": amount, "platform_outstanding": total,
+            "lender_share_percent": amount / total * 100 if total else None,
+            "loan_count": sum(item["loan_count"] for item in others), "borrower_count": borrower_count,
+            "quality_codes": list(qualities.values())})
+    for item in items:
+        item.pop("_lender_key")
+    return {"status": "complete", "reporting_period": reporting_period.isoformat(), "items": items, "display_items": display_items,
             "coverage": {"missing_lender_rows": coverage[0], "unassigned_outstanding": float(coverage[1]),
                          "missing_outstanding_rows": coverage[2]}}
 
