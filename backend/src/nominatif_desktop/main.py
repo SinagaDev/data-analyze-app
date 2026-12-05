@@ -297,6 +297,10 @@ class CandidateMetadata(BaseModel):
         return value
 
 
+class SharePointRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=8192)
+
+
 class CommitFile(CandidateMetadata):
     expected_sha256: str = Field(min_length=64, max_length=64)
 
@@ -367,6 +371,52 @@ def imports_discover(payload: DiscoverRequest):
                          item["file_name"], item["size_bytes"], item["sha256"] or "", item["status"],
                          item["period_hint"], item["platform_hint"]])
     return {"items": items, "scanned_directories": directories, "skipped": skipped}
+
+
+@app.post("/api/v1/imports/sharepoint")
+def imports_sharepoint(payload: SharePointRequest):
+    from urllib.parse import urlsplit
+    from nominatif_desktop.sharepoint_guest import GuestClient, _validate_guest_download_url
+
+    parsed = urlsplit(payload.url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host.endswith(".sharepoint.com") or parsed.username or parsed.password:
+        raise HTTPException(400, "Gunakan tautan publik Anyone HTTPS dari SharePoint/OneDrive.")
+    client = GuestClient()
+    staging = STAGING_DIR / uuid.uuid4().hex
+    paths = []
+    try:
+        staging.mkdir(mode=0o700)
+        for item in client._enumerate_guest_sharepoint(payload.url):
+            name = Path(item.name).name
+            if name != item.name or name.startswith((".", "~$")) or Path(name).suffix.lower() not in SUPPORTED:
+                continue
+            if item.size > MAX_FILE_BYTES or len(paths) >= 2000:
+                raise ValueError("Folder melewati batas 2.000 file atau 500 MiB per file.")
+            _validate_guest_download_url(item.download_url or "", host)
+            folder = staging / str(len(paths))
+            folder.mkdir(mode=0o700)
+            target = folder / name
+            with client.client.stream("GET", item.download_url, follow_redirects=False) as response:
+                response.raise_for_status()
+                size = 0
+                with target.open("wb") as output:
+                    for chunk in response.iter_bytes(1024 * 1024):
+                        size += len(chunk)
+                        if size > MAX_FILE_BYTES:
+                            raise ValueError("Ukuran file melebihi batas 500 MiB.")
+                        output.write(chunk)
+            paths.append(str(target))
+        if not paths:
+            raise ValueError("Tidak ada file CSV atau XLSX pada folder publik ini.")
+        return imports_discover(DiscoverRequest(paths=paths))
+    except Exception as exc:
+        shutil.rmtree(staging, ignore_errors=True)
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(400, "Folder tidak dapat diakses. Pastikan tautan Anyone aktif dan folder berisi CSV/XLSX.") from exc
+    finally:
+        client.client.close()
 
 
 @app.post("/api/v1/imports/review")

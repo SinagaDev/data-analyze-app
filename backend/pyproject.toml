@@ -5,6 +5,7 @@ requires-python = ">=3.12"
 dependencies = [
   "duckdb==1.4.1",
   "fastapi==0.121.0",
+  "httpx==0.28.1",
   "openpyxl==3.1.5",
   "pyinstaller==6.16.0",
   "uvicorn==0.38.0",

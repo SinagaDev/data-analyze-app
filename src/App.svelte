@@ -100,6 +100,23 @@
     })
   }
 
+  let sharepointUrl = ''
+
+  async function discoverSharePoint() {
+    if (!sharepointUrl.trim()) return
+    busy = true
+    serviceError = ''
+    statusMessage = ''
+    try {
+      const result = await api<{ items: Candidate[]; scanned_directories: number; skipped: number }>('/imports/sharepoint', { method: 'POST', body: JSON.stringify({ url: sharepointUrl.trim() }) })
+      candidates = result.items.map(item => ({ ...item, reporting_period: item.period_hint ?? '', platform_name: '' }))
+      selected = new Set(result.items.filter(item => item.status === 'ready').map(item => item.path))
+      statusMessage = `${result.items.length} file ditemukan dari folder publik.`
+      sharepointUrl = ''
+    } catch (error) { serviceError = error instanceof Error ? error.message : 'Folder tidak dapat diakses.' }
+    finally { busy = false }
+  }
+
   async function discover(kind: 'files' | 'folder') {
     serviceError = ''
     statusMessage = ''
@@ -189,6 +206,8 @@
     {#if statusMessage}<div class="notice">{statusMessage}</div>{/if}
 
     <section class="intro"><div><div class="eyebrow">SESI BARU</div><h2>Mulai dengan file laporan</h2><p>Pilih beberapa file nominatif sekaligus atau periksa satu folder beserta subfoldernya. File sumber tidak diubah.</p></div><div class="actions"><button class="secondary" onclick={() => discover('files')} disabled={busy}>Pilih file</button><button class="primary" onclick={() => discover('folder')} disabled={busy}>{busy ? 'Memindai…' : 'Pilih folder'}</button></div></section>
+
+    <section class="dashboard-scope"><label for="sharepoint-url">URL folder SharePoint / OneDrive publik (Anyone)</label><div class="actions"><input id="sharepoint-url" type="url" bind:value={sharepointUrl} placeholder="https://…sharepoint.com/…" /><button class="primary" onclick={discoverSharePoint} disabled={busy || !sharepointUrl.trim()}>Ambil file</button></div></section>
 
     <section class="dashboard-scope"><div><span class="eyebrow">PERIODE LAPORAN</span><label class="month-label"><input type="month" bind:value={dashboardMonth} onchange={changeDashboardMonth} /> <span>· tiap bulan dihitung terpisah</span></label></div></section>
     {#if dashboard?.platforms.length}
