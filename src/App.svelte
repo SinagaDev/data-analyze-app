@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { getCurrentWindow } from '@tauri-apps/api/window'
+  import { listen } from '@tauri-apps/api/event'
+  import { invoke } from '@tauri-apps/api/core'
   import { ask } from '@tauri-apps/plugin-dialog'
   import { api, selectExportDestination, selectImportSource, type Candidate } from './lib/desktop'
 
@@ -13,6 +15,7 @@
   let importJobId: string | null = null
   let importProgress = ''
   let cancelRequested = false
+  let exitPromptOpen = false
   let mappingItem: Candidate | null = null
   let mappingRow = '1'
   let mappingHeaders: string[] = []
@@ -152,17 +155,27 @@
     } finally { busy = false }
   }
 
+  async function requestClose() {
+    if (exitPromptOpen) return
+    exitPromptOpen = true
+    try {
+      if (!hasSessionData && !busy || await ask(busy
+        ? 'Proses masih berlangsung. Menutup aplikasi dapat membatalkan proses. Tetap tutup?'
+        : 'Data dan hasil sesi akan dibersihkan saat aplikasi dibuka kembali. Pastikan hasil sudah diekspor. Tutup aplikasi?',
+        { title: 'Tutup Nominatif Analyst', kind: 'warning' })) await invoke('confirm_exit')
+    } catch (error) { serviceError = error instanceof Error ? error.message : 'Aplikasi tidak dapat ditutup dengan aman.' }
+    finally { exitPromptOpen = false }
+  }
+
   onMount(() => {
     let unlisten: (() => void) | undefined
+    let unlistenExit: (() => void) | undefined
     const window = getCurrentWindow()
     window.onCloseRequested(async event => {
-      if (!hasSessionData && !busy) return
       event.preventDefault()
-      const message = busy
-        ? 'Proses masih berlangsung. Menutup aplikasi dapat membatalkan proses. Tetap tutup?'
-        : 'Data dan hasil sesi akan dibersihkan saat aplikasi dibuka kembali. Pastikan hasil sudah diekspor. Tutup aplikasi?'
-      if (await ask(message, { title: 'Tutup Nominatif Analyst', kind: 'warning' })) await window.destroy()
+      void requestClose()
     }).then(stop => { unlisten = stop }).catch(error => { serviceError = String(error) })
+    void listen('app-exit-requested', () => { void requestClose() }).then(stop => { unlistenExit = stop }).catch(error => { serviceError = String(error) })
     void (async () => {
       try {
         const state = await api<{ status: string; storage: typeof storage }>('/session/status')
@@ -173,7 +186,7 @@
         serviceError = error instanceof Error ? error.message : 'Layanan analisis lokal belum siap.'
       }
     })()
-    return () => unlisten?.()
+    return () => { unlisten?.(); unlistenExit?.() }
   })
 
   async function refreshDashboard() {

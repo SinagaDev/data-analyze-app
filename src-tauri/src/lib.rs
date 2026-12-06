@@ -11,7 +11,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use tauri_plugin_shell::{
     process::{CommandChild, CommandEvent},
     ShellExt,
@@ -23,6 +23,7 @@ struct ServiceState {
     token: Option<String>,
     child: Option<CommandChild>,
     instance_lock: Option<File>,
+    allow_exit: bool,
 }
 
 #[derive(Serialize)]
@@ -40,6 +41,15 @@ fn local_service(state: State<'_, Mutex<ServiceState>>) -> Result<ServiceBootstr
         base_url: state.base_url.clone().ok_or("Layanan lokal belum siap")?,
         token: state.token.clone().ok_or("Layanan lokal belum siap")?,
     })
+}
+
+#[tauri::command]
+fn confirm_exit(app: tauri::AppHandle, state: State<'_, Mutex<ServiceState>>) -> Result<(), String> {
+    let mut state = state.lock().map_err(|_| "Status layanan tidak tersedia".to_string())?;
+    state.allow_exit = true;
+    drop(state);
+    app.exit(0);
+    Ok(())
 }
 
 fn acquire_instance_lock(path: &PathBuf) -> Result<File, String> {
@@ -60,8 +70,30 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .manage(Mutex::new(ServiceState::default()))
-        .invoke_handler(tauri::generate_handler![local_service])
+        .on_menu_event(|app, event| {
+            if event.id().as_ref() == "safe-quit" {
+                let _ = app.emit("app-exit-requested", ());
+            }
+        })
+        .invoke_handler(tauri::generate_handler![local_service, confirm_exit])
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            {
+                use tauri::menu::{Menu, MenuItem};
+                let menu = Menu::default(app.handle())?;
+                if let Some(app_menu) = menu.items()?.first().and_then(|item| item.as_submenu()).cloned() {
+                    for item in app_menu.items()? {
+                        if let Some(quit) = item.as_predefined_menuitem() {
+                            if quit.text().is_ok_and(|text| text.starts_with("Quit")) {
+                                app_menu.remove(quit)?;
+                            }
+                        }
+                    }
+                    let quit = MenuItem::with_id(app, "safe-quit", "Quit Nominatif Analyst", true, Some("Cmd+Q"))?;
+                    app_menu.append(&quit)?;
+                    app.set_menu(menu)?;
+                }
+            }
             println!("Memulai layanan analisis dan database lokal...");
             let data_dir = app.path().app_data_dir()?;
             fs::create_dir_all(&data_dir)?;
@@ -149,8 +181,17 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("gagal membuat aplikasi desktop")
-        .run(|app, event| {
-            if let tauri::RunEvent::Exit = event {
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { api, .. } => {
+                let allowed = app.try_state::<Mutex<ServiceState>>()
+                    .and_then(|state| state.lock().ok().map(|state| state.allow_exit))
+                    .unwrap_or(false);
+                if !allowed {
+                    api.prevent_exit();
+                    let _ = app.emit("app-exit-requested", ());
+                }
+            }
+            tauri::RunEvent::Exit => {
                 if let Some(state) = app.try_state::<Mutex<ServiceState>>() {
                     if let Ok(mut state) = state.lock() {
                         if let Some(child) = state.child.take() {
@@ -160,6 +201,7 @@ pub fn run() {
                     }
                 }
             }
+            _ => {}
         });
 }
 
