@@ -341,7 +341,7 @@ class LoanInput(BaseModel):
     loan_id: str | None = Field(default=None, max_length=200)
     contract_no: str | None = Field(default=None, max_length=200)
     credit_grade: str | None = Field(default=None, max_length=100)
-    days_past_due: int | None = Field(default=None, ge=0)
+    days_past_due: int | None = Field(default=None, ge=0, le=2**63 - 1)
     outstanding_amount: Decimal | None = Field(default=None, max_digits=24, decimal_places=2, allow_inf_nan=False)
     quality_code: int | None = Field(default=None, ge=1, le=5)
 
@@ -657,7 +657,11 @@ def imports_review(payload: ReviewRequest):
     reviewed = []
     for path_text in payload.paths:
         item = safe_candidate(path_text)
-        result = {**item, "valid": False, "source_rows": 0, "accepted_rows": 0, "warnings": [], "errors": []}
+        result = {**item, "valid": False, "source_rows": 0, "accepted_rows": 0, "warning_count": 0, "warnings": [], "errors": []}
+        def warn(row, field, reason):
+            result['warning_count'] += 1
+            if len(result['warnings']) < 50:
+                result['warnings'].append({"row": row, "field": field, "reason": reason})
         if item["status"] == "ready":
             try:
                 headers, rows, sheet_name = iter_source_rows(Path(path_text), payload.sheets.get(path_text))
@@ -672,16 +676,17 @@ def imports_review(payload: ReviewRequest):
                             continue
                         result["source_rows"] += 1
                         result["accepted_rows"] += 1
-                        for field in ("outstanding_amount",):
+                        for field, parser in (("outstanding_amount", parse_amount), ("days_past_due", parse_dpd), ("quality_code", parse_kol)):
                             index = mapping.get(field)
                             value = values[index] if index is not None and index < len(values) else None
-                            if value not in (None, "") and parse_number(str(value)) is None:
-                                if len(result["warnings"]) < 50:
-                                    result["warnings"].append({"row": row_no, "field": field, "reason": "Nilai tidak terbaca dan akan tetap kosong"})
+                            if value not in (None, "") and parser(str(value)) is None:
+                                warn(row_no, field, "Nilai tidak valid dan akan tetap kosong")
                         identity_index = mapping.get("borrower_identity_no")
                         identity_value = values[identity_index] if identity_index is not None and identity_index < len(values) else None
-                        if isinstance(identity_value, (int, float)) and len(result["warnings"]) < 50:
-                            result["warnings"].append({"row": row_no, "field": "borrower_identity_no", "reason": "Identitas berupa angka; nol awal mungkin sudah hilang di workbook"})
+                        if isinstance(identity_value, (int, float)):
+                            warn(row_no, "borrower_identity_no", "Identitas berupa angka; nol awal mungkin sudah hilang di workbook")
+                        elif identity_value not in (None, "") and not borrower_identity_hash(str(identity_value), None)[0]:
+                            warn(row_no, "borrower_identity_no", "Identitas tidak valid dan tidak dapat dicocokkan lintas platform")
                     if not result["source_rows"]:
                         result["errors"].append("Tidak ada baris data setelah header.")
                 result["valid"] = not result["errors"]
@@ -798,6 +803,28 @@ def parse_number(value: str | None) -> Decimal | None:
         return None
 
 
+def parse_amount(value: str | None) -> Decimal | None:
+    parsed = parse_number(value)
+    if parsed is None or abs(parsed) >= Decimal('1e22'):
+        return None
+    try:
+        return parsed if parsed == parsed.quantize(Decimal('0.01')) else None
+    except InvalidOperation:
+        return None
+
+
+def parse_dpd(value: str | None) -> int | None:
+    parsed = parse_number(value)
+    if parsed is None or parsed != parsed.to_integral_value() or parsed < 0 or parsed > 2**63 - 1:
+        return None
+    return int(parsed)
+
+
+def parse_kol(value: str | None) -> int | None:
+    parsed = parse_number(value)
+    return int(parsed) if parsed in (1, 2, 3, 4, 5) else None
+
+
 def borrower_identity_hash(identity: str | None, birth_date: str | None) -> tuple[str | None, str | None]:
     value = str(identity or "").strip()
     if not re.fullmatch(r"[0-9]{16}", value) or value[:6] == "000000":
@@ -883,14 +910,13 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                                 def val(key: str):
                                     index = mapping.get(key)
                                     return str(values[index]).strip() if index is not None and index < len(values) and values[index] not in (None, "") else None
-                                amount = parse_number(val("outstanding_amount"))
-                                dpd = parse_number(val("days_past_due"))
-                                kol = parse_number(val("quality_code"))
+                                amount = parse_amount(val("outstanding_amount"))
+                                dpd = parse_dpd(val("days_past_due"))
+                                kol = parse_kol(val("quality_code"))
                                 match_key, borrower_ref = borrower_identity_hash(val("borrower_identity_no"), val("borrower_birth_date"))
                                 write_row((submission_id, row_no, meta.platform_name.strip(), val("lender_id"), val("lender_identity_no"), val("lender_name"),
                                     match_key, borrower_ref, val("borrower_name"), val("loan_id"), val("contract_no"),
-                                    val("credit_grade"), int(dpd) if dpd is not None and dpd == dpd.to_integral_value() else None,
-                                    amount, int(kol) if kol is not None and kol in (1, 2, 3, 4, 5) else None, source.name, meta.reporting_period))
+                                    val("credit_grade"), dpd, amount, kol, source.name, meta.reporting_period))
                                 source_values = [[str(headers[i]) if i < len(headers) and headers[i] else f"Kolom {i + 1}",
                                                   str(values[i]) if i < len(values) and values[i] is not None else None]
                                                  for i in range(max(len(headers), len(values)))]

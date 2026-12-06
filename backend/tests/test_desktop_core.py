@@ -223,11 +223,28 @@ class DesktopCoreTests(unittest.TestCase):
 
     def test_staging_is_removed_and_transaction_rolled_back_on_error(self):
         path = self.create_csv('overflow.csv', [['Lender', '1234560101900001', '9' * 30, '1', '0']])
-        self.assertEqual(self.commit(path)['failed'], 1)
+        with patch.object(main, 'parse_amount', side_effect=ValueError('synthetic failure')):
+            self.assertEqual(self.commit(path)['failed'], 1)
         with main.database_connection() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM loans').fetchone()[0], 0)
             self.assertEqual(db.execute('SELECT count(*) FROM submissions').fetchone()[0], 0)
         self.assertEqual(list(main.STAGING_DIR.iterdir()), [])
+
+    def test_invalid_numeric_values_remain_null_and_are_reported(self):
+        path = self.create_csv('invalid.csv', [['Lender', '1234560101900001', '1,2345', '7', '-1']])
+        review = main.imports_review(main.ReviewRequest(paths=[str(path)]))
+        self.assertEqual({warning['field'] for warning in review['items'][0]['warnings']}, {'outstanding_amount', 'days_past_due', 'quality_code'})
+        self.assertEqual(self.commit(path)['committed'], 1)
+        with main.database_connection() as db:
+            self.assertEqual(db.execute('SELECT outstanding_amount, days_past_due, quality_code FROM loans').fetchone(), (None, None, None))
+        summary = main.dashboard_summary(date(2026, 10, 1))['platforms'][0]
+        self.assertEqual((summary['missing_amount_rows'], summary['missing_dpd_rows'], summary['missing_kol_rows']), (1, 1, 1))
+
+    def test_review_counts_all_warnings_while_limiting_preview(self):
+        path = self.create_csv('warnings.csv', [['Lender', '1234560101900001', 'invalid', '1', '0']] * 60)
+        result = main.imports_review(main.ReviewRequest(paths=[str(path)]))['items'][0]
+        self.assertEqual(result['warning_count'], 60)
+        self.assertEqual(len(result['warnings']), 50)
 
     def test_export_contains_all_borrowers_masks_identity_and_escapes_formulas(self):
         from uuid import uuid4

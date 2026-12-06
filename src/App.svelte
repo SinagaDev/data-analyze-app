@@ -8,7 +8,7 @@
   let serviceError = ''
   let candidates: Candidate[] = []
   let reviewOpen = false
-  let reviewRows: { path: string; file_name: string; sheet_name?: string | null; valid: boolean; source_rows: number; accepted_rows: number; warnings: { row: number; field: string; reason: string }[]; errors: string[] }[] = []
+  let reviewRows: { path: string; file_name: string; sheet_name?: string | null; valid: boolean; source_rows: number; accepted_rows: number; warning_count: number; warnings: { row: number; field: string; reason: string }[]; errors: string[] }[] = []
   let busy = false
   let importJobId: string | null = null
   let importProgress = ''
@@ -500,7 +500,7 @@
     <dialog open class="confirm-modal" aria-labelledby="confirm-title">
       <div class="eyebrow">KONFIRMASI IMPOR</div><h2 id="confirm-title">Simpan file terpilih?</h2>
       <p>{selected.size} file akan disimpan ke sesi lokal setelah lulus pemeriksaan. Periksa jumlah baris, platform dan periode berikut. File sumber tidak diubah.</p>
-      <ul class="review-list">{#each reviewRows.filter(row => selected.has(row.path)) as row (row.path)}<li><strong>{row.file_name}{row.sheet_name ? ` · ${row.sheet_name}` : ''}</strong><span>{candidates.find(item => item.path === row.path)?.platform_name || 'Platform belum diisi'} · {candidates.find(item => item.path === row.path)?.reporting_period || 'Periode belum diisi'} · {row.accepted_rows.toLocaleString('id-ID')} baris siap</span>{#if candidates.find(item => item.path === row.path)?.replaces_submission_id}<small>Mengganti: {submissions.find(sub => sub.submission_id === candidates.find(item => item.path === row.path)?.replaces_submission_id)?.file_name ?? 'submission tidak ditemukan'}</small>{:else}<small>Bagian baru</small>{/if}{#if row.warnings.length}<small>{row.warnings.length} peringatan · {row.warnings.map(warning => `baris ${warning.row}: ${warning.reason}`).join('; ')}</small>{/if}</li>{/each}</ul>
+      <ul class="review-list">{#each reviewRows.filter(row => selected.has(row.path)) as row (row.path)}<li><strong>{row.file_name}{row.sheet_name ? ` · ${row.sheet_name}` : ''}</strong><span>{candidates.find(item => item.path === row.path)?.platform_name || 'Platform belum diisi'} · {candidates.find(item => item.path === row.path)?.reporting_period || 'Periode belum diisi'} · {row.accepted_rows.toLocaleString('id-ID')} baris siap</span>{#if candidates.find(item => item.path === row.path)?.replaces_submission_id}<small>Mengganti: {submissions.find(sub => sub.submission_id === candidates.find(item => item.path === row.path)?.replaces_submission_id)?.file_name ?? 'submission tidak ditemukan'}</small>{:else}<small>Bagian baru</small>{/if}{#if row.warnings.length}<small>{row.warning_count} peringatan{row.warning_count > row.warnings.length ? ` (menampilkan ${row.warnings.length} pertama)` : ''} · {row.warnings.map(warning => `baris ${warning.row}: ${warning.reason}`).join('; ')}</small>{/if}</li>{/each}</ul>
       <div class="confirm-actions"><button class="secondary" onclick={() => reviewOpen = false} disabled={busy}>Kembali</button><button class="primary" onclick={commitImport} disabled={busy}>{busy ? 'Menyimpan…' : 'Konfirmasi & impor'}</button></div>
     </dialog>
   </div>
