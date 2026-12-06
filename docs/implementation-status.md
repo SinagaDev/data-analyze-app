@@ -1,6 +1,6 @@
 # Desktop PRD implementation and verification status
 
-Audit: 5 December 2026. Scope: desktop PRD D1–D17 in `PRD.md` and the current sibling web checkout. The historical web PRD is reference only where superseded by the desktop PRD. Source presence is not proof of native runtime or business parity. **The application does not yet meet the PRD release gate.**
+Audit: 6 December 2026. Scope: desktop PRD D1–D17 in `PRD.md` and the current sibling web checkout. The historical web PRD is reference only where superseded by the desktop PRD. Source presence is not proof of native runtime or business parity. **The application does not yet meet the PRD release gate.**
 
 ## Requirements inventory
 
@@ -22,7 +22,7 @@ Audit: 5 December 2026. Scope: desktop PRD D1–D17 in `PRD.md` and the current 
 | D12 export, privacy and network | Not complete | Dashboard XLSX export, formula escaping, masked identity, export audit and a close warning are implemented; loan CSV export is also present; full export parity, native close-flow and large export verification remain. Local/offline architecture requires security testing. |
 | D13 performance | Not complete | Local synthetic benchmark below is preliminary. A synthetic 1m-row Mac import was measured; Windows, 500 MB, large XLSX/export and clean-machine measurements remain. |
 | D14 acceptance | Not complete | See acceptance matrix below; no full AC has been signed off. |
-| D15 release | Partial | v0.1.4 GitHub prerelease contains Apple Silicon and Intel DMGs, a Windows x64 EXE, and an MSI. The tagged v0.1.5 build failed its Windows test because a CSV iterator kept the source file open after an injected parsing error; this is fixed and covered. Builds are unsigned and macOS is not notarized; clean-machine installs and release gate remain unverified. |
+| D15 release | Partial | v0.1.6 GitHub prerelease contains Apple Silicon and Intel DMGs, a Windows x64 EXE, and an MSI. All three native build runners and the release publish job succeeded; each runner also passed the backend tests. v0.1.5 had failed its Windows test because a CSV iterator kept the source file open after an injected parsing error; v0.1.6 closes it and includes the regression coverage. Builds are unsigned and macOS is not notarized; clean-machine installs and release gate remain unverified. |
 | D16 risks | Open | Data semantics, full parity, secure lifecycle, performance and native release risks remain. |
 | D17 decisions and assumptions | Partial | Session reset, no app login/Monitoring and public-link model are represented; outstanding domain assumptions require reconciliation and owner review. |
 
