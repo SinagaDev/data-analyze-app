@@ -21,7 +21,7 @@ from decimal import Decimal, InvalidOperation
 from contextlib import asynccontextmanager, ExitStack
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import duckdb
 import uvicorn
@@ -290,11 +290,18 @@ class DiscoverRequest(BaseModel):
     paths: list[str] = Field(min_length=1, max_length=2000)
 
 
+class ImportFormat(BaseModel):
+    csv_encoding: Literal['auto', 'utf-8-sig', 'cp1252'] = 'auto'
+    csv_delimiter: Literal['auto', ',', ';', '\t', '|'] = 'auto'
+    number_locale: Literal['auto', 'id', 'en'] = 'auto'
+
+
 class ReviewRequest(BaseModel):
     paths: list[str] = Field(min_length=1, max_length=2000)
     sheets: dict[str, str] = Field(default_factory=dict)
     header_rows: dict[str, int] = Field(default_factory=dict)
     column_mappings: dict[str, dict[str, int]] = Field(default_factory=dict)
+    formats: dict[str, ImportFormat] = Field(default_factory=dict)
 
 
 class CandidateMetadata(BaseModel):
@@ -371,12 +378,14 @@ class CommitFile(CandidateMetadata):
     replaces_submission_id: uuid.UUID | None = None
     header_row: int | None = Field(default=None, ge=1, le=10000)
     column_mapping: dict[str, int] = Field(default_factory=dict)
+    format: ImportFormat = Field(default_factory=ImportFormat)
 
 
 class ColumnInspection(BaseModel):
     path: str = Field(min_length=1)
     sheet_name: str | None = Field(default=None, max_length=255)
     header_row: int = Field(default=1, ge=1, le=10000)
+    format: ImportFormat = Field(default_factory=ImportFormat)
 
 
 class CommitRequest(BaseModel):
@@ -680,7 +689,8 @@ def imports_review(payload: ReviewRequest):
                 result['warnings'].append({"row": row, "field": field, "reason": reason})
         if item["status"] == "ready":
             try:
-                headers, rows, sheet_name, detected_header_row = iter_source_rows(Path(path_text), payload.sheets.get(path_text), payload.header_rows.get(path_text))
+                options = payload.formats.get(path_text, ImportFormat())
+                headers, rows, sheet_name, detected_header_row = iter_source_rows(Path(path_text), payload.sheets.get(path_text), payload.header_rows.get(path_text), options)
                 result['sheet_name'] = sheet_name
                 result['header_row'] = detected_header_row
                 mapping = map_columns(headers, payload.column_mappings.get(path_text, {}))
@@ -699,7 +709,7 @@ def imports_review(payload: ReviewRequest):
                         for field, parser in (("outstanding_amount", parse_amount), ("days_past_due", parse_dpd), ("quality_code", parse_kol)):
                             index = mapping.get(field)
                             value = values[index] if index is not None and index < len(values) else None
-                            if value not in (None, "") and parser(str(value)) is None:
+                            if value not in (None, "") and parser(value, options.number_locale) is None:
                                 warn(row_no, field, "Nilai tidak valid dan akan tetap kosong")
                         identity_index = mapping.get("borrower_identity_no")
                         identity_value = values[identity_index] if identity_index is not None and identity_index < len(values) else None
@@ -740,7 +750,7 @@ def inspect_columns(payload: ColumnInspection):
     if item['status'] != 'ready':
         raise HTTPException(400, item['message'] or 'File tidak dapat dibaca.')
     try:
-        headers, _, sheet, _ = iter_source_rows(Path(payload.path), payload.sheet_name, payload.header_row)
+        headers, _, sheet, _ = iter_source_rows(Path(payload.path), payload.sheet_name, payload.header_row, payload.format)
         if len(headers) > 16384:
             raise ValueError("Jumlah kolom melewati batas 16384.")
         return {"headers": [str(value) if value is not None else '' for value in headers],
@@ -751,7 +761,8 @@ def inspect_columns(payload: ColumnInspection):
         raise HTTPException(400, "Header tidak dapat dibaca dari file.") from exc
 
 
-def iter_source_rows(path: Path, sheet_name: str | None = None, selected_header_row: int | None = None):
+def iter_source_rows(path: Path, sheet_name: str | None = None, selected_header_row: int | None = None, options: ImportFormat | None = None):
+    options = options or ImportFormat()
     if selected_header_row is not None and not 1 <= selected_header_row <= 10000:
         raise ValueError("Nomor baris header harus antara 1 dan 10000.")
     def header_matches(row):
@@ -762,18 +773,24 @@ def iter_source_rows(path: Path, sheet_name: str | None = None, selected_header_
         import csv
         with path.open("rb") as raw:
             sample = raw.read(65536)
-            encoding = "utf-8-sig"
+            encoding = options.csv_encoding
+            if encoding == 'auto':
+                encoding = "utf-8-sig"
+                try:
+                    codecs.getincrementaldecoder(encoding)().decode(sample, final=False)
+                except UnicodeDecodeError:
+                    encoding = "cp1252"
+        if options.csv_delimiter == 'auto':
             try:
-                codecs.getincrementaldecoder(encoding)().decode(sample, final=False)
-            except UnicodeDecodeError:
-                encoding = "cp1252"
-        try:
-            dialect = csv.Sniffer().sniff(sample.decode(encoding, errors="replace"), delimiters=",;\t|")
-        except csv.Error:
+                dialect = csv.Sniffer().sniff(sample.decode(encoding, errors="replace"), delimiters=",;\t|")
+            except csv.Error:
+                dialect = csv.excel
+        else:
             dialect = csv.excel
+        delimiter = dialect.delimiter if options.csv_delimiter == 'auto' else options.csv_delimiter
         header, header_row = [], 0
         with path.open("r", encoding=encoding, newline="") as text:
-            reader = csv.reader(text, dialect)
+            reader = csv.reader(text, dialect, delimiter=delimiter)
             for number, row in enumerate(reader, start=1):
                 if (selected_header_row is not None and number == selected_header_row) or (selected_header_row is None and header_matches(row)):
                     header, header_row = row, number
@@ -785,7 +802,7 @@ def iter_source_rows(path: Path, sheet_name: str | None = None, selected_header_
 
         def csv_data_rows():
             with path.open("r", encoding=encoding, newline="") as text:
-                for number, row in enumerate(csv.reader(text, dialect), start=1):
+                for number, row in enumerate(csv.reader(text, dialect, delimiter=delimiter), start=1):
                     if number > header_row:
                         yield number, row
 
@@ -840,11 +857,25 @@ def iter_source_rows(path: Path, sheet_name: str | None = None, selected_header_
         raise ValueError("Format tidak didukung")
 
 
-def parse_number(value: str | None) -> Decimal | None:
+def parse_number(value: Any, locale: str = 'auto') -> Decimal | None:
     if not value or not str(value).strip():
-        return None
+        return Decimal(0) if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool) else None
+    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+        try:
+            parsed = Decimal(str(value))
+            return parsed if parsed.is_finite() else None
+        except InvalidOperation:
+            return None
     value = str(value).strip().replace(" ", "")
-    if "," in value and "." in value:
+    if locale == 'id':
+        if not re.fullmatch(r'[+-]?(?:\d+|\d{1,3}(?:\.\d{3})+)(?:,\d+)?', value):
+            return None
+        value = value.replace('.', '').replace(',', '.')
+    elif locale == 'en':
+        if not re.fullmatch(r'[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?', value):
+            return None
+        value = value.replace(',', '')
+    elif "," in value and "." in value:
         value = value.replace(".", "").replace(",", ".") if value.rfind(",") > value.rfind(".") else value.replace(",", "")
     elif "," in value:
         value = value.replace(",", "") if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+", value) else value.replace(",", ".")
@@ -857,8 +888,8 @@ def parse_number(value: str | None) -> Decimal | None:
         return None
 
 
-def parse_amount(value: str | None) -> Decimal | None:
-    parsed = parse_number(value)
+def parse_amount(value: Any, locale: str = 'auto') -> Decimal | None:
+    parsed = parse_number(value, locale)
     if parsed is None or abs(parsed) >= Decimal('1e22'):
         return None
     try:
@@ -867,15 +898,15 @@ def parse_amount(value: str | None) -> Decimal | None:
         return None
 
 
-def parse_dpd(value: str | None) -> int | None:
-    parsed = parse_number(value)
+def parse_dpd(value: Any, locale: str = 'auto') -> int | None:
+    parsed = parse_number(value, locale)
     if parsed is None or parsed != parsed.to_integral_value() or parsed < 0 or parsed > 2**63 - 1:
         return None
     return int(parsed)
 
 
-def parse_kol(value: str | None) -> int | None:
-    parsed = parse_number(value)
+def parse_kol(value: Any, locale: str = 'auto') -> int | None:
+    parsed = parse_number(value, locale)
     return int(parsed) if parsed in (1, 2, 3, 4, 5) else None
 
 
@@ -917,11 +948,12 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
             results.append({"file_name": Path(meta.path).name, "status": "failed", "message": item["message"]})
             continue
         source = Path(meta.path)
+        rows = None
         try:
             stat_before = source.stat()
             if item["sha256"] != meta.expected_sha256:
                 raise ValueError("File berubah sejak tahap pemeriksaan. Pindai dan validasi ulang sebelum impor.")
-            headers, rows, source_sheet, detected_header_row = iter_source_rows(source, meta.sheet_name, meta.header_row)
+            headers, rows, source_sheet, detected_header_row = iter_source_rows(source, meta.sheet_name, meta.header_row, meta.format)
             mapping = map_columns(headers, meta.column_mapping)
             missing = REQUIRED_HEADERS - set(mapping)
             if missing:
@@ -964,9 +996,12 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                                 def val(key: str):
                                     index = mapping.get(key)
                                     return str(values[index]).strip() if index is not None and index < len(values) and values[index] not in (None, "") else None
-                                amount = parse_amount(val("outstanding_amount"))
-                                dpd = parse_dpd(val("days_past_due"))
-                                kol = parse_kol(val("quality_code"))
+                                def raw(key: str):
+                                    index = mapping.get(key)
+                                    return values[index] if index is not None and index < len(values) else None
+                                amount = parse_amount(raw("outstanding_amount"), meta.format.number_locale)
+                                dpd = parse_dpd(raw("days_past_due"), meta.format.number_locale)
+                                kol = parse_kol(raw("quality_code"), meta.format.number_locale)
                                 match_key, borrower_ref = borrower_identity_hash(val("borrower_identity_no"), val("borrower_birth_date"))
                                 write_row((submission_id, row_no, meta.platform_name.strip(), val("lender_id"), val("lender_identity_no"), val("lender_name"),
                                     match_key, borrower_ref, val("borrower_name"), val("loan_id"), val("contract_no"),
@@ -998,7 +1033,7 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                         VALUES (?, ?, ?, ?, ?, ?, ?, 'committed', current_timestamp, ?, ?)""",
                         [submission_id, file_id, meta.reporting_period, meta.platform_name.strip(), digest, source_rows, count,
                          str(meta.replaces_submission_id) if meta.replaces_submission_id else None,
-                         json.dumps({'sheet_name': source_sheet, 'header_row': detected_header_row, 'column_mapping': mapping})])
+                         json.dumps({'sheet_name': source_sheet, 'header_row': detected_header_row, 'column_mapping': mapping, 'format': meta.format.model_dump()})])
                     db.execute("INSERT INTO audit_events VALUES (?, 'import_committed', ?, current_timestamp)",
                         [str(uuid.uuid4()), json.dumps({"file_name": source.name, "rows": count, "period": meta.reporting_period.isoformat()})])
                     if cancel and cancel.is_set():
@@ -1011,8 +1046,12 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
             batch_hashes.add(digest)
             affected_periods.add(meta.reporting_period.replace(day=1))
         except ImportCancelled:
+            if hasattr(rows, 'close'):
+                rows.close()
             results.append({"file_name": source.name, "status": "cancelled", "message": "Dibatalkan; file tidak disimpan."})
         except Exception as exc:
+            if hasattr(rows, 'close'):
+                rows.close()
             message = "Data tidak dapat disimpan. Periksa format dan rentang nilai pada file." if isinstance(exc, duckdb.Error) else str(exc)[:300]
             results.append({"file_name": source.name, "status": "failed", "message": message})
     for period in sorted(affected_periods):

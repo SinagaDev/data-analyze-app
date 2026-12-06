@@ -18,6 +18,7 @@
   let mappingHeaders: string[] = []
   let mappingFields: Record<string, string> = {}
   let mappingDraft: Record<string, string> = {}
+  let mappingFormat = { csv_encoding: 'auto', csv_delimiter: 'auto', number_locale: 'auto' }
 
   function openMapping(item: Candidate) {
     mappingItem = item
@@ -25,13 +26,14 @@
     mappingHeaders = []
     mappingFields = {}
     mappingDraft = {}
+    mappingFormat = item.import_format ? { ...item.import_format } : { csv_encoding: 'auto', csv_delimiter: 'auto', number_locale: 'auto' }
   }
 
   async function inspectMapping() {
     if (!mappingItem || !/^\d+$/.test(mappingRow) || Number(mappingRow) < 1 || Number(mappingRow) > 10000) { serviceError = 'Baris header harus antara 1 dan 10000.'; return }
     try {
       const result = await api<{ headers: string[]; mapping: Record<string, number>; fields: Record<string, string> }>('/imports/columns', {
-        method: 'POST', body: JSON.stringify({ path: mappingItem.path, sheet_name: mappingItem.selected_sheet || null, header_row: Number(mappingRow) }),
+        method: 'POST', body: JSON.stringify({ path: mappingItem.path, sheet_name: mappingItem.selected_sheet || null, header_row: Number(mappingRow), format: mappingFormat }),
       })
       mappingHeaders = result.headers
       mappingFields = Object.fromEntries(Object.entries(result.fields).map(([label, field]) => [field, label]))
@@ -44,6 +46,7 @@
     if (!mappingItem || !mappingHeaders.length) return
     mappingItem.header_row = Number(mappingRow)
     mappingItem.column_mapping = Object.fromEntries(Object.entries(mappingDraft).map(([field, index]) => [field, Number(index)]))
+    mappingItem.import_format = { ...mappingFormat }
     mappingItem = null
   }
   let hasSessionData = false
@@ -410,7 +413,7 @@
     busy = true
     try {
       const result = await api<{ accepted: number; message: string; items: typeof reviewRows }>('/imports/review', {
-        method: 'POST', body: JSON.stringify({ paths: [...selected], sheets: Object.fromEntries(candidates.filter(item => selected.has(item.path) && item.selected_sheet).map(item => [item.path, item.selected_sheet])), header_rows: Object.fromEntries(candidates.filter(item => selected.has(item.path) && item.header_row).map(item => [item.path, item.header_row])), column_mappings: Object.fromEntries(candidates.filter(item => selected.has(item.path) && item.column_mapping).map(item => [item.path, item.column_mapping])) }),
+        method: 'POST', body: JSON.stringify({ paths: [...selected], sheets: Object.fromEntries(candidates.filter(item => selected.has(item.path) && item.selected_sheet).map(item => [item.path, item.selected_sheet])), header_rows: Object.fromEntries(candidates.filter(item => selected.has(item.path) && item.header_row).map(item => [item.path, item.header_row])), column_mappings: Object.fromEntries(candidates.filter(item => selected.has(item.path) && item.column_mapping).map(item => [item.path, item.column_mapping])), formats: Object.fromEntries(candidates.filter(item => selected.has(item.path) && item.import_format).map(item => [item.path, item.import_format])) }),
       })
       statusMessage = result.message
       reviewRows = result.items
@@ -434,7 +437,7 @@
     try {
       const started = await api<{ job_id: string }>('/jobs/import', {
         method: 'POST', body: JSON.stringify({ files: files.map(item => ({
-          path: item.path, expected_sha256: item.sha256, platform_name: item.platform_name?.trim(), reporting_period: `${item.reporting_period}-01`, sheet_name: item.selected_sheet || null, replaces_submission_id: item.replaces_submission_id || null, header_row: item.header_row || null, column_mapping: item.column_mapping ?? {},
+          path: item.path, expected_sha256: item.sha256, platform_name: item.platform_name?.trim(), reporting_period: `${item.reporting_period}-01`, sheet_name: item.selected_sheet || null, replaces_submission_id: item.replaces_submission_id || null, header_row: item.header_row || null, column_mapping: item.column_mapping ?? {}, format: item.import_format ?? {},
         })) }),
       })
       importJobId = started.job_id
@@ -618,6 +621,9 @@
   <div class="modal-backdrop" role="presentation"><dialog open class="confirm-modal evidence-modal" aria-labelledby="mapping-title">
     <h2 id="mapping-title">Pemetaan kolom</h2><p>{mappingItem.file_name}{mappingItem.selected_sheet ? ` · ${mappingItem.selected_sheet}` : ''}. Pilih baris header dan pasangan kolom. Satu kolom tidak boleh digunakan untuk beberapa field.</p>
     {#if serviceError}<div class="alert">{serviceError}</div>{/if}
+    <div class="loan-form"><label>Format angka<select bind:value={mappingFormat.number_locale}><option value="auto">Otomatis</option><option value="id">Indonesia (1.234,56)</option><option value="en">Internasional (1,234.56)</option></select></label>
+      {#if mappingItem.file_name.toLowerCase().endsWith('.csv')}<label>Encoding CSV<select bind:value={mappingFormat.csv_encoding} onchange={() => mappingHeaders = []}><option value="auto">Otomatis</option><option value="utf-8-sig">UTF-8</option><option value="cp1252">Windows-1252</option></select></label><label>Pemisah CSV<select bind:value={mappingFormat.csv_delimiter} onchange={() => mappingHeaders = []}><option value="auto">Otomatis</option><option value=",">Koma</option><option value=";">Titik koma</option><option value={'\t'}>Tab</option><option value="|">Pipe</option></select></label>{/if}
+    </div>
     <div class="borrower-filters"><label>Baris header <input type="text" inputmode="numeric" bind:value={mappingRow} oninput={() => { mappingHeaders = []; mappingDraft = {} }} aria-label="Nomor baris header" /></label><button class="secondary" onclick={inspectMapping}>Baca header</button></div>
     {#if mappingHeaders.length}<div class="table-wrap"><table><thead><tr><th>Field</th><th>Kolom sumber</th></tr></thead><tbody>{#each Object.entries(mappingFields) as [field, label]}<tr><td>{label}{['lender_name','borrower_identity_no','outstanding_amount'].includes(field) ? ' *' : ''}</td><td><select class="meta-input" bind:value={mappingDraft[field]}><option value="-1">Tidak dipetakan</option>{#each mappingHeaders as header, index}<option value={String(index)}>{index + 1}. {header || '(kosong)'}</option>{/each}</select></td></tr>{/each}</tbody></table></div>{/if}
     <div class="confirm-actions"><button class="secondary" onclick={() => mappingItem = null}>Batal</button><button class="primary" onclick={saveMapping} disabled={!mappingHeaders.length}>Gunakan pemetaan</button></div>

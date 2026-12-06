@@ -259,6 +259,29 @@ class DesktopCoreTests(unittest.TestCase):
         summary = main.dashboard_summary(date(2026, 10, 1))['platforms'][0]
         self.assertEqual((summary['missing_amount_rows'], summary['missing_dpd_rows'], summary['missing_kol_rows']), (1, 1, 1))
 
+    def test_csv_import_format_supports_locales_delimiters_and_encoding(self):
+        path = self.root / 'lokal.csv'
+        with path.open('w', newline='', encoding='cp1252') as file:
+            writer = csv.writer(file, delimiter=';')
+            writer.writerow(['Nama Pemberi Dana', 'Nomor Identitas Penerima Dana', 'Nominal Sisa Pendanaan Berjalan', 'Kode Kualitas Pendanaan', 'Hari Keterlambatan'])
+            writer.writerow(['Pemberi Dana é', '1234560101900001', '1.234,56', '3', '1'])
+        options = main.ImportFormat(csv_encoding='cp1252', csv_delimiter=';', number_locale='id')
+        review = main.imports_review(main.ReviewRequest(paths=[str(path)], formats={str(path): options}))
+        self.assertTrue(review['items'][0]['valid'])
+        result = main._commit_import(main.CommitRequest(files=[{'path': str(path), 'platform_name': 'A', 'reporting_period': '2026-10-01',
+            'expected_sha256': main.safe_candidate(str(path))['sha256'], 'format': options.model_dump()}]))
+        self.assertEqual(result['committed'], 1)
+        with main.database_connection() as db:
+            self.assertEqual(db.execute('SELECT lender_name, outstanding_amount FROM loans').fetchone(), ('Pemberi Dana é', main.Decimal('1234.56')))
+            stored = json.loads(db.execute('SELECT import_options FROM submissions').fetchone()[0])['format']
+        self.assertEqual(stored, options.model_dump())
+
+    def test_numeric_locale_does_not_reinterpret_numeric_xlsx_values(self):
+        self.assertEqual(main.parse_amount('1.234,56', 'id'), main.Decimal('1234.56'))
+        self.assertEqual(main.parse_amount('1,234.56', 'en'), main.Decimal('1234.56'))
+        self.assertIsNone(main.parse_amount(1.234, 'id'))
+        self.assertEqual(main.parse_amount(0, 'id'), main.Decimal('0'))
+
     def test_review_counts_all_warnings_while_limiting_preview(self):
         path = self.create_csv('warnings.csv', [['Lender', '1234560101900001', 'invalid', '1', '0']] * 60)
         result = main.imports_review(main.ReviewRequest(paths=[str(path)]))['items'][0]

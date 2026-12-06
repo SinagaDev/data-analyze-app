@@ -18,6 +18,7 @@ export type Candidate = {
   replaces_submission_id?: string
   header_row?: number
   column_mapping?: Record<string, number>
+  import_format?: { csv_encoding: string; csv_delimiter: string; number_locale: string }
 }
 
 type Bootstrap = { base_url: string; token: string }
