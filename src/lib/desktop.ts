@@ -16,6 +16,8 @@ export type Candidate = {
   sheets?: string[]
   selected_sheet?: string
   replaces_submission_id?: string
+  header_row?: number
+  column_mapping?: Record<string, number>
 }
 
 type Bootstrap = { base_url: string; token: string }

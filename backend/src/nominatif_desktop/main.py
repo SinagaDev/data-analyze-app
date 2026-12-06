@@ -102,7 +102,8 @@ def initialize_session() -> None:
                 submission_id UUID PRIMARY KEY, file_id UUID NOT NULL, reporting_period DATE NOT NULL,
                 platform_name VARCHAR NOT NULL, sha256 VARCHAR NOT NULL, source_rows UBIGINT NOT NULL,
                 accepted_rows UBIGINT NOT NULL, status VARCHAR NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, replaces_submission_id UUID, mutation_seq UBIGINT NOT NULL DEFAULT 0
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, replaces_submission_id UUID, mutation_seq UBIGINT NOT NULL DEFAULT 0,
+                import_options JSON NOT NULL DEFAULT '{}'
             );
             CREATE TABLE loans (
                 submission_id UUID NOT NULL, source_row_no UBIGINT NOT NULL, platform_name VARCHAR NOT NULL,
@@ -292,6 +293,8 @@ class DiscoverRequest(BaseModel):
 class ReviewRequest(BaseModel):
     paths: list[str] = Field(min_length=1, max_length=2000)
     sheets: dict[str, str] = Field(default_factory=dict)
+    header_rows: dict[str, int] = Field(default_factory=dict)
+    column_mappings: dict[str, dict[str, int]] = Field(default_factory=dict)
 
 
 class CandidateMetadata(BaseModel):
@@ -366,6 +369,14 @@ class CommitFile(CandidateMetadata):
     expected_sha256: str = Field(min_length=64, max_length=64)
     sheet_name: str | None = Field(default=None, max_length=255)
     replaces_submission_id: uuid.UUID | None = None
+    header_row: int | None = Field(default=None, ge=1, le=10000)
+    column_mapping: dict[str, int] = Field(default_factory=dict)
+
+
+class ColumnInspection(BaseModel):
+    path: str = Field(min_length=1)
+    sheet_name: str | None = Field(default=None, max_length=255)
+    header_row: int = Field(default=1, ge=1, le=10000)
 
 
 class CommitRequest(BaseModel):
@@ -424,11 +435,11 @@ def session_status():
 def list_submissions():
     with DB_LOCK, database_connection() as db:
         rows = db.execute("""SELECT s.submission_id, s.platform_name, s.reporting_period, f.file_name,
-            s.accepted_rows, s.status, s.created_at, s.replaces_submission_id FROM submissions s
+            s.accepted_rows, s.status, s.created_at, s.replaces_submission_id, s.import_options FROM submissions s
             JOIN source_files f ON f.file_id=s.file_id ORDER BY s.created_at DESC""").fetchall()
     return {"items": [{"submission_id": str(row[0]), "platform_name": row[1], "reporting_period": row[2].isoformat(),
                        "file_name": row[3], "accepted_rows": row[4], "status": row[5], "created_at": row[6].isoformat() + 'Z',
-                       "replaces_submission_id": str(row[7]) if row[7] else None} for row in rows]}
+                       "replaces_submission_id": str(row[7]) if row[7] else None, "import_options": json.loads(row[8])} for row in rows]}
 
 
 @app.delete("/api/v1/submissions/{submission_id}")
@@ -669,9 +680,13 @@ def imports_review(payload: ReviewRequest):
                 result['warnings'].append({"row": row, "field": field, "reason": reason})
         if item["status"] == "ready":
             try:
-                headers, rows, sheet_name = iter_source_rows(Path(path_text), payload.sheets.get(path_text))
+                headers, rows, sheet_name, detected_header_row = iter_source_rows(Path(path_text), payload.sheets.get(path_text), payload.header_rows.get(path_text))
                 result['sheet_name'] = sheet_name
-                mapping = {HEADERS.get(str(name).strip()): i for i, name in enumerate(headers) if HEADERS.get(str(name).strip())}
+                result['header_row'] = detected_header_row
+                mapping = map_columns(headers, payload.column_mappings.get(path_text, {}))
+                result['mapping'] = [{"field": field, "column": str(headers[index]), "index": index + 1} for field, index in mapping.items()]
+                mapped = set(mapping.values())
+                result['unmapped_columns'] = [str(name) if name else f"Kolom {index + 1}" for index, name in enumerate(headers) if index not in mapped]
                 missing = REQUIRED_HEADERS - set(mapping)
                 if missing:
                     result["errors"].append("Kolom wajib tidak ditemukan: " + ", ".join(sorted(missing)))
@@ -704,7 +719,41 @@ def imports_review(payload: ReviewRequest):
             "message": "Validasi selesai. Periksa cakupan dan peringatan sebelum impor."}
 
 
-def iter_source_rows(path: Path, sheet_name: str | None = None):
+def map_columns(headers: list, overrides: dict[str, int]) -> dict[str, int]:
+    mapping = {HEADERS.get(str(name).strip()): i for i, name in enumerate(headers) if HEADERS.get(str(name).strip())}
+    allowed = set(HEADERS.values())
+    for field, index in overrides.items():
+        if field not in allowed or not isinstance(index, int) or isinstance(index, bool) or index < -1 or index >= len(headers):
+            raise ValueError("Pemetaan kolom tidak valid.")
+        if index == -1:
+            mapping.pop(field, None)
+        else:
+            mapping[field] = index
+    if len(mapping.values()) != len(set(mapping.values())):
+        raise ValueError("Satu kolom sumber tidak dapat digunakan untuk beberapa field.")
+    return mapping
+
+
+@app.post("/api/v1/imports/columns")
+def inspect_columns(payload: ColumnInspection):
+    item = safe_candidate(payload.path)
+    if item['status'] != 'ready':
+        raise HTTPException(400, item['message'] or 'File tidak dapat dibaca.')
+    try:
+        headers, _, sheet, _ = iter_source_rows(Path(payload.path), payload.sheet_name, payload.header_row)
+        if len(headers) > 16384:
+            raise ValueError("Jumlah kolom melewati batas 16384.")
+        return {"headers": [str(value) if value is not None else '' for value in headers],
+                "sheet_name": sheet, "mapping": map_columns(headers, {}), "fields": HEADERS}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(400, "Header tidak dapat dibaca dari file.") from exc
+
+
+def iter_source_rows(path: Path, sheet_name: str | None = None, selected_header_row: int | None = None):
+    if selected_header_row is not None and not 1 <= selected_header_row <= 10000:
+        raise ValueError("Nomor baris header harus antara 1 dan 10000.")
     def header_matches(row):
         mapped = {HEADERS.get(str(value).strip()) for value in row}
         return REQUIRED_HEADERS.issubset(mapped)
@@ -726,13 +775,13 @@ def iter_source_rows(path: Path, sheet_name: str | None = None):
         with path.open("r", encoding=encoding, newline="") as text:
             reader = csv.reader(text, dialect)
             for number, row in enumerate(reader, start=1):
-                if header_matches(row):
+                if (selected_header_row is not None and number == selected_header_row) or (selected_header_row is None and header_matches(row)):
                     header, header_row = row, number
                     break
-                if number >= 20:
+                if number >= (selected_header_row or 20):
                     break
             if not header:
-                raise ValueError("Header nominatif yang diwajibkan tidak ditemukan dalam 20 baris pertama.")
+                raise ValueError("Baris header yang dipilih tidak ditemukan atau kosong." if selected_header_row else "Header nominatif yang diwajibkan tidak ditemukan dalam 20 baris pertama.")
 
         def csv_data_rows():
             with path.open("r", encoding=encoding, newline="") as text:
@@ -742,7 +791,7 @@ def iter_source_rows(path: Path, sheet_name: str | None = None):
 
         if sheet_name:
             raise ValueError("Pemilihan sheet hanya berlaku untuk XLSX.")
-        return header, csv_data_rows(), None
+        return header, csv_data_rows(), None, header_row
     elif path.suffix.lower() == ".xlsx":
         from openpyxl import load_workbook
 
@@ -766,14 +815,14 @@ def iter_source_rows(path: Path, sheet_name: str | None = None):
         header, header_row = [], 0
         for number, row in enumerate(sheet.iter_rows(values_only=True), start=1):
             values = [str(value or "") for value in row]
-            if header_matches(values):
+            if (selected_header_row is not None and number == selected_header_row) or (selected_header_row is None and header_matches(values)):
                 header, header_row = values, number
                 break
-            if number >= 20:
+            if number >= (selected_header_row or 20):
                 break
         if not header:
             workbook.close()
-            raise ValueError("Header nominatif yang diwajibkan tidak ditemukan dalam 20 baris pertama.")
+            raise ValueError("Baris header yang dipilih tidak ditemukan atau kosong." if selected_header_row else "Header nominatif yang diwajibkan tidak ditemukan dalam 20 baris pertama.")
         workbook.close()
 
         def xlsx_data_rows():
@@ -786,7 +835,7 @@ def iter_source_rows(path: Path, sheet_name: str | None = None):
             finally:
                 book.close()
 
-        return header, xlsx_data_rows(), sheet.title
+        return header, xlsx_data_rows(), sheet.title, header_row
     else:
         raise ValueError("Format tidak didukung")
 
@@ -872,8 +921,8 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
             stat_before = source.stat()
             if item["sha256"] != meta.expected_sha256:
                 raise ValueError("File berubah sejak tahap pemeriksaan. Pindai dan validasi ulang sebelum impor.")
-            headers, rows, source_sheet = iter_source_rows(source, meta.sheet_name)
-            mapping = {HEADERS.get(str(name).strip()): i for i, name in enumerate(headers) if HEADERS.get(str(name).strip())}
+            headers, rows, source_sheet, detected_header_row = iter_source_rows(source, meta.sheet_name, meta.header_row)
+            mapping = map_columns(headers, meta.column_mapping)
             missing = REQUIRED_HEADERS - set(mapping)
             if missing:
                 raise ValueError("Kolom wajib tidak ditemukan: " + ", ".join(sorted(missing)))
@@ -945,10 +994,11 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                         db.execute("UPDATE submissions SET status='superseded' WHERE submission_id=?", [str(meta.replaces_submission_id)])
                     db.execute("UPDATE analysis_runs SET status='stale' WHERE reporting_period=? AND status='completed'", [meta.reporting_period])
                     db.execute("""INSERT INTO submissions(submission_id, file_id, reporting_period, platform_name, sha256,
-                        source_rows, accepted_rows, status, created_at, replaces_submission_id)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, 'committed', current_timestamp, ?)""",
+                        source_rows, accepted_rows, status, created_at, replaces_submission_id, import_options)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, 'committed', current_timestamp, ?, ?)""",
                         [submission_id, file_id, meta.reporting_period, meta.platform_name.strip(), digest, source_rows, count,
-                         str(meta.replaces_submission_id) if meta.replaces_submission_id else None])
+                         str(meta.replaces_submission_id) if meta.replaces_submission_id else None,
+                         json.dumps({'sheet_name': source_sheet, 'header_row': detected_header_row, 'column_mapping': mapping})])
                     db.execute("INSERT INTO audit_events VALUES (?, 'import_committed', ?, current_timestamp)",
                         [str(uuid.uuid4()), json.dumps({"file_name": source.name, "rows": count, "period": meta.reporting_period.isoformat()})])
                     if cancel and cancel.is_set():

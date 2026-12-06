@@ -98,7 +98,7 @@ class DesktopCoreTests(unittest.TestCase):
         sheet.append(headers)
         sheet.append(['Active', '1234560101900001', 100])
         book.save(path)
-        _, rows, _ = main.iter_source_rows(path)
+        _, rows, _, _ = main.iter_source_rows(path)
         self.assertEqual(list(rows)[0][1][0], 'Active')
         book.remove(sheet)
         book.save(path)
@@ -166,8 +166,27 @@ class DesktopCoreTests(unittest.TestCase):
         header = 'Nama Pemberi Dana,Nomor Identitas Penerima Dana,Nominal Sisa Pendanaan Berjalan\n'
         prefix = header + 'x' * (65535 - len(header.encode('utf-8')))
         path.write_bytes((prefix + '€' + ',1234560101900001,100\n').encode('utf-8'))
-        _, rows, _ = main.iter_source_rows(path)
+        _, rows, _, _ = main.iter_source_rows(path)
         self.assertTrue(next(rows)[1][0].endswith('€'))
+
+    def test_custom_header_and_column_mapping_are_used_for_review_and_import(self):
+        path = self.root / 'custom.csv'
+        path.write_text('catatan\nmetadata\nPemberi,NIK borrower,Saldo,Kolek\nLender,1234560101900001,100,3\n', encoding='utf-8')
+        inspection = main.inspect_columns(main.ColumnInspection(path=str(path), header_row=3))
+        self.assertEqual(inspection['headers'], ['Pemberi', 'NIK borrower', 'Saldo', 'Kolek'])
+        mapping = {'lender_name': 0, 'borrower_identity_no': 1, 'outstanding_amount': 2, 'quality_code': 3}
+        review = main.imports_review(main.ReviewRequest(paths=[str(path)], header_rows={str(path): 3}, column_mappings={str(path): mapping}))
+        self.assertEqual(review['accepted'], 1)
+        self.assertEqual(review['items'][0]['header_row'], 3)
+        self.assertEqual(len(review['items'][0]['mapping']), 4)
+        self.assertEqual(review['items'][0]['unmapped_columns'], [])
+        payload = {'path': str(path), 'platform_name': 'A', 'reporting_period': '2026-10-01',
+                   'expected_sha256': main.safe_candidate(str(path))['sha256'], 'header_row': 3, 'column_mapping': mapping}
+        self.assertEqual(main.imports_commit(main.CommitRequest(files=[payload]))['committed'], 1)
+        self.assertEqual(main.dashboard_summary(date(2026, 10, 1))['platforms'][0]['npf_gross_amount'], 100)
+        self.assertEqual(main.list_submissions()['items'][0]['import_options']['header_row'], 3)
+        self.assertEqual(main.list_submissions()['items'][0]['import_options']['column_mapping'], mapping)
+        with self.assertRaises(ValueError): main.map_columns(inspection['headers'], {'lender_name': 0, 'outstanding_amount': 0})
 
     def test_borrower_strict_thresholds_and_kol_differences(self):
         from uuid import uuid4

@@ -8,11 +8,44 @@
   let serviceError = ''
   let candidates: Candidate[] = []
   let reviewOpen = false
-  let reviewRows: { path: string; file_name: string; sheet_name?: string | null; valid: boolean; source_rows: number; accepted_rows: number; warning_count: number; warnings: { row: number; field: string; reason: string }[]; errors: string[] }[] = []
+  let reviewRows: { path: string; file_name: string; sheet_name?: string | null; header_row?: number; mapping?: { field: string; column: string; index: number }[]; unmapped_columns?: string[]; valid: boolean; source_rows: number; accepted_rows: number; warning_count: number; warnings: { row: number; field: string; reason: string }[]; errors: string[] }[] = []
   let busy = false
   let importJobId: string | null = null
   let importProgress = ''
   let cancelRequested = false
+  let mappingItem: Candidate | null = null
+  let mappingRow = '1'
+  let mappingHeaders: string[] = []
+  let mappingFields: Record<string, string> = {}
+  let mappingDraft: Record<string, string> = {}
+
+  function openMapping(item: Candidate) {
+    mappingItem = item
+    mappingRow = String(item.header_row ?? 1)
+    mappingHeaders = []
+    mappingFields = {}
+    mappingDraft = {}
+  }
+
+  async function inspectMapping() {
+    if (!mappingItem || !/^\d+$/.test(mappingRow) || Number(mappingRow) < 1 || Number(mappingRow) > 10000) { serviceError = 'Baris header harus antara 1 dan 10000.'; return }
+    try {
+      const result = await api<{ headers: string[]; mapping: Record<string, number>; fields: Record<string, string> }>('/imports/columns', {
+        method: 'POST', body: JSON.stringify({ path: mappingItem.path, sheet_name: mappingItem.selected_sheet || null, header_row: Number(mappingRow) }),
+      })
+      mappingHeaders = result.headers
+      mappingFields = Object.fromEntries(Object.entries(result.fields).map(([label, field]) => [field, label]))
+      mappingDraft = Object.fromEntries(Object.keys(mappingFields).map(field => [field, String(result.mapping[field] ?? -1)]))
+      serviceError = ''
+    } catch (error) { serviceError = error instanceof Error ? error.message : 'Header tidak dapat diperiksa.' }
+  }
+
+  function saveMapping() {
+    if (!mappingItem || !mappingHeaders.length) return
+    mappingItem.header_row = Number(mappingRow)
+    mappingItem.column_mapping = Object.fromEntries(Object.entries(mappingDraft).map(([field, index]) => [field, Number(index)]))
+    mappingItem = null
+  }
   let hasSessionData = false
   let statusMessage = ''
   let selected = new Set<string>()
@@ -377,7 +410,7 @@
     busy = true
     try {
       const result = await api<{ accepted: number; message: string; items: typeof reviewRows }>('/imports/review', {
-        method: 'POST', body: JSON.stringify({ paths: [...selected], sheets: Object.fromEntries(candidates.filter(item => selected.has(item.path) && item.selected_sheet).map(item => [item.path, item.selected_sheet])) }),
+        method: 'POST', body: JSON.stringify({ paths: [...selected], sheets: Object.fromEntries(candidates.filter(item => selected.has(item.path) && item.selected_sheet).map(item => [item.path, item.selected_sheet])), header_rows: Object.fromEntries(candidates.filter(item => selected.has(item.path) && item.header_row).map(item => [item.path, item.header_row])), column_mappings: Object.fromEntries(candidates.filter(item => selected.has(item.path) && item.column_mapping).map(item => [item.path, item.column_mapping])) }),
       })
       statusMessage = result.message
       reviewRows = result.items
@@ -401,7 +434,7 @@
     try {
       const started = await api<{ job_id: string }>('/jobs/import', {
         method: 'POST', body: JSON.stringify({ files: files.map(item => ({
-          path: item.path, expected_sha256: item.sha256, platform_name: item.platform_name?.trim(), reporting_period: `${item.reporting_period}-01`, sheet_name: item.selected_sheet || null, replaces_submission_id: item.replaces_submission_id || null,
+          path: item.path, expected_sha256: item.sha256, platform_name: item.platform_name?.trim(), reporting_period: `${item.reporting_period}-01`, sheet_name: item.selected_sheet || null, replaces_submission_id: item.replaces_submission_id || null, header_row: item.header_row || null, column_mapping: item.column_mapping ?? {},
         })) }),
       })
       importJobId = started.job_id
@@ -493,8 +526,8 @@
 
     {#if candidates.length}
       <section class="card"><div class="card-head"><div><h3>Tinjau file yang ditemukan</h3><p>Pilih file untuk melanjutkan. Platform dan periode harus diperiksa sebelum data disimpan.</p></div><button class="primary" onclick={prepareImport} disabled={busy || selected.size === 0}>{busy ? 'Memproses…' : `Tinjau ${selected.size} file`}</button></div>
-        <div class="table-wrap"><table><thead><tr><th></th><th>File</th><th>Sheet</th><th>Bagian yang diganti</th><th>Perkiraan platform</th><th>Periode</th><th>Ukuran</th><th>Status</th></tr></thead><tbody>
-          {#each candidates as item (item.path)}<tr><td><input type="checkbox" checked={selected.has(item.path)} disabled={item.status !== 'ready'} onchange={() => toggle(item.path)} aria-label={`Pilih ${item.file_name}`} /></td><td><strong>{item.file_name}</strong><small>{item.relative_path}</small></td><td>{#if item.sheets?.length}<select class="meta-input" bind:value={item.selected_sheet} aria-label={`Sheet ${item.file_name}`}><option value="">Otomatis</option>{#each item.sheets as sheet}<option value={sheet}>{sheet}</option>{/each}</select>{:else}—{/if}</td><td><select class="meta-input" bind:value={item.replaces_submission_id} onchange={() => chooseReplacement(item)} aria-label={`Bagian diganti ${item.file_name}`}><option value="">Bagian baru</option>{#each submissions.filter(sub => sub.status === "committed") as sub}<option value={sub.submission_id}>{sub.file_name} · {sub.platform_name} · {sub.reporting_period.slice(0,7)}</option>{/each}</select></td><td><input class="meta-input" bind:value={item.platform_name} placeholder={item.platform_hint ?? 'Pilih platform'} aria-label={`Platform ${item.file_name}`} /></td><td><input class="meta-input month" type="month" bind:value={item.reporting_period} aria-label={`Periode ${item.file_name}`} /></td><td>{(item.size_bytes / 1024 / 1024).toFixed(1)} MB</td><td><span class:good={item.status === 'ready'} class="pill">{item.message ?? item.status}</span></td></tr>{/each}
+        <div class="table-wrap"><table><thead><tr><th></th><th>File</th><th>Sheet</th><th>Header / pemetaan</th><th>Bagian yang diganti</th><th>Perkiraan platform</th><th>Periode</th><th>Ukuran</th><th>Status</th></tr></thead><tbody>
+          {#each candidates as item (item.path)}<tr><td><input type="checkbox" checked={selected.has(item.path)} disabled={item.status !== 'ready'} onchange={() => toggle(item.path)} aria-label={`Pilih ${item.file_name}`} /></td><td><strong>{item.file_name}</strong><small>{item.relative_path}</small></td><td>{#if item.sheets?.length}<select class="meta-input" bind:value={item.selected_sheet} onchange={() => { item.header_row = undefined; item.column_mapping = undefined }} aria-label={`Sheet ${item.file_name}`}><option value="">Otomatis</option>{#each item.sheets as sheet}<option value={sheet}>{sheet}</option>{/each}</select>{:else}—{/if}</td><td><button class="secondary" onclick={() => openMapping(item)} disabled={busy || item.status !== "ready"}>{item.header_row ? `Header ${item.header_row}` : "Otomatis / atur"}</button></td><td><select class="meta-input" bind:value={item.replaces_submission_id} onchange={() => chooseReplacement(item)} aria-label={`Bagian diganti ${item.file_name}`}><option value="">Bagian baru</option>{#each submissions.filter(sub => sub.status === "committed") as sub}<option value={sub.submission_id}>{sub.file_name} · {sub.platform_name} · {sub.reporting_period.slice(0,7)}</option>{/each}</select></td><td><input class="meta-input" bind:value={item.platform_name} placeholder={item.platform_hint ?? 'Pilih platform'} aria-label={`Platform ${item.file_name}`} /></td><td><input class="meta-input month" type="month" bind:value={item.reporting_period} aria-label={`Periode ${item.file_name}`} /></td><td>{(item.size_bytes / 1024 / 1024).toFixed(1)} MB</td><td><span class:good={item.status === 'ready'} class="pill">{item.message ?? item.status}</span></td></tr>{/each}
         </tbody></table></div>
       </section>
     {:else if !dashboard?.platforms.length}
@@ -531,7 +564,7 @@
     <dialog open class="confirm-modal" aria-labelledby="confirm-title">
       <div class="eyebrow">KONFIRMASI IMPOR</div><h2 id="confirm-title">Simpan file terpilih?</h2>
       <p>{selected.size} file akan disimpan ke sesi lokal setelah lulus pemeriksaan. Periksa jumlah baris, platform dan periode berikut. File sumber tidak diubah.</p>
-      <ul class="review-list">{#each reviewRows.filter(row => selected.has(row.path)) as row (row.path)}<li><strong>{row.file_name}{row.sheet_name ? ` · ${row.sheet_name}` : ''}</strong><span>{candidates.find(item => item.path === row.path)?.platform_name || 'Platform belum diisi'} · {candidates.find(item => item.path === row.path)?.reporting_period || 'Periode belum diisi'} · {row.accepted_rows.toLocaleString('id-ID')} baris siap</span>{#if candidates.find(item => item.path === row.path)?.replaces_submission_id}<small>Mengganti: {submissions.find(sub => sub.submission_id === candidates.find(item => item.path === row.path)?.replaces_submission_id)?.file_name ?? 'submission tidak ditemukan'}</small>{:else}<small>Bagian baru</small>{/if}{#if row.warnings.length}<small>{row.warning_count} peringatan{row.warning_count > row.warnings.length ? ` (menampilkan ${row.warnings.length} pertama)` : ''} · {row.warnings.map(warning => `baris ${warning.row}: ${warning.reason}`).join('; ')}</small>{/if}</li>{/each}</ul>
+      <ul class="review-list">{#each reviewRows.filter(row => selected.has(row.path)) as row (row.path)}<li><strong>{row.file_name}{row.sheet_name ? ` · ${row.sheet_name}` : ''}</strong><span>{candidates.find(item => item.path === row.path)?.platform_name || 'Platform belum diisi'} · {candidates.find(item => item.path === row.path)?.reporting_period || 'Periode belum diisi'} · {row.accepted_rows.toLocaleString('id-ID')} baris siap · header baris {row.header_row ?? '—'}</span>{#if candidates.find(item => item.path === row.path)?.replaces_submission_id}<small>Mengganti: {submissions.find(sub => sub.submission_id === candidates.find(item => item.path === row.path)?.replaces_submission_id)?.file_name ?? 'submission tidak ditemukan'}</small>{:else}<small>Bagian baru</small>{/if}<details><summary>Periksa pemetaan · {row.unmapped_columns?.length ?? 0} kolom belum dipetakan</summary><small>{row.mapping?.map(item => `${item.field} ← ${item.column || `kolom ${item.index}`}`).join('; ')}</small>{#if row.unmapped_columns?.length}<small>Belum dipetakan: {row.unmapped_columns.join(', ')}</small>{/if}</details>{#if row.warnings.length}<small>{row.warning_count} peringatan{row.warning_count > row.warnings.length ? ` (menampilkan ${row.warnings.length} pertama)` : ''} · {row.warnings.map(warning => `baris ${warning.row}: ${warning.reason}`).join('; ')}</small>{/if}</li>{/each}</ul>
       <div class="confirm-actions"><button class="secondary" onclick={() => reviewOpen = false} disabled={busy}>Kembali</button><button class="primary" onclick={commitImport} disabled={busy}>{busy ? 'Menyimpan…' : 'Konfirmasi & impor'}</button></div>
     </dialog>
   </div>
@@ -578,5 +611,15 @@
     <h2 id="analysis-detail-title">Input analisis</h2><p>Periode {analysisDetail.reporting_period.slice(0,7)} · {analysisDetail.status === 'stale' ? 'Hasil kedaluwarsa karena data berubah' : analysisDetail.status}</p>
     <div class="table-wrap"><table><thead><tr><th>Platform</th><th>File</th><th>Perubahan manual</th><th>SHA-256 file asal</th></tr></thead><tbody>{#each analysisDetail.inputs as input (input.submission_id)}<tr><td>{input.platform_name}</td><td>{input.file_name}</td><td>{input.mutation_seq}</td><td>{input.sha256}</td></tr>{/each}</tbody></table></div>
     <div class="confirm-actions"><button class="secondary" onclick={() => analysisDetail = null}>Tutup</button></div>
+  </dialog></div>
+{/if}
+
+{#if mappingItem}
+  <div class="modal-backdrop" role="presentation"><dialog open class="confirm-modal evidence-modal" aria-labelledby="mapping-title">
+    <h2 id="mapping-title">Pemetaan kolom</h2><p>{mappingItem.file_name}{mappingItem.selected_sheet ? ` · ${mappingItem.selected_sheet}` : ''}. Pilih baris header dan pasangan kolom. Satu kolom tidak boleh digunakan untuk beberapa field.</p>
+    {#if serviceError}<div class="alert">{serviceError}</div>{/if}
+    <div class="borrower-filters"><label>Baris header <input type="text" inputmode="numeric" bind:value={mappingRow} oninput={() => { mappingHeaders = []; mappingDraft = {} }} aria-label="Nomor baris header" /></label><button class="secondary" onclick={inspectMapping}>Baca header</button></div>
+    {#if mappingHeaders.length}<div class="table-wrap"><table><thead><tr><th>Field</th><th>Kolom sumber</th></tr></thead><tbody>{#each Object.entries(mappingFields) as [field, label]}<tr><td>{label}{['lender_name','borrower_identity_no','outstanding_amount'].includes(field) ? ' *' : ''}</td><td><select class="meta-input" bind:value={mappingDraft[field]}><option value="-1">Tidak dipetakan</option>{#each mappingHeaders as header, index}<option value={String(index)}>{index + 1}. {header || '(kosong)'}</option>{/each}</select></td></tr>{/each}</tbody></table></div>{/if}
+    <div class="confirm-actions"><button class="secondary" onclick={() => mappingItem = null}>Batal</button><button class="primary" onclick={saveMapping} disabled={!mappingHeaders.length}>Gunakan pemetaan</button></div>
   </dialog></div>
 {/if}
