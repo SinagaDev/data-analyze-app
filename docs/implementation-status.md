@@ -7,7 +7,7 @@ Audit: 6 December 2026. Scope: desktop PRD D1–D17 in `PRD.md` and the current 
 | PRD | Status | Evidence and outstanding work |
 |---|---|---|
 | D1–D3 objective, stack and scope | Partial | Tauri, Svelte, Python sidecar and session DuckDB exist. The application has no login or scheduled Monitoring, as specified. Web parity remains incomplete. |
-| D4 lifecycle and protection | Partial | Instance lock, per-user storage, loopback, token, host/origin checks and child handshake exist. A close warning exists; startup recovery, full job shutdown, orphan recovery, disk-space checks and native security/lifecycle tests remain. |
+| D4 lifecycle and protection | Partial | Instance lock, per-user storage, loopback, token, host/origin checks and child handshake exist. macOS close and native Quit route through a confirmation before exit; local DMG launch confirmed service startup. Windows native lifecycle, startup recovery, full job shutdown, orphan recovery, disk-space checks and broader native security tests remain. |
 | D5 workflow | Partial | File/folder discovery, review, commit and summary exist. Dashboard XLSX export exists; sheet/mapping controls, batch defaults, progress, job queue, full job handling and evidence remain incomplete. Manual analysis, selected-platform scope and latest completion time are available. |
 | D6.1 discovery and versions | Partial | Recursive local scanning, skip statuses, hints and content hashes exist. Explicit replacement of a selected submission preserves the superseded version and current views exclude it. Full logical-part naming, duplicate review and lineage workflows remain. |
 | D6.1a SharePoint | Partial | Public SharePoint folder/file links can stage supported files. Live Anyone link, offline handling, incomplete downloads, per-file errors, link forms and nested-folder parity need verification; private links are excluded. |
@@ -19,10 +19,10 @@ Audit: 6 December 2026. Scope: desktop PRD D1–D17 in `PRD.md` and the current 
 | D9 web parity | Not complete | See surface inventory below. Desktop has basic loan create/edit/delete, submission history/deletion and dashboard XLSX export, but complete loan fields and validation, settings, scenario/finding workflows, comparisons and all exports do not yet match the web. No owner-approved deferrals. |
 | D10 jobs | Partial | A single background import queue shows per-file progress and supports cooperative cancellation with per-file rollback. Durable job history, detailed validation progress, retry, analysis queue/coalescing, stale results and interruption handling remain. |
 | D11 accessibility and UX | Partial | Initial dashboard and import UI exist. Inactive navigation is disabled. Keyboard/screen-reader and display scaling validation, progress, retry and detailed states remain. |
-| D12 export, privacy and network | Not complete | Dashboard XLSX export, formula escaping, masked identity, export audit and a close warning are implemented; loan CSV export is also present; full export parity, native close-flow and large export verification remain. Local/offline architecture requires security testing. |
+| D12 export, privacy and network | Not complete | Dashboard XLSX export, formula escaping, masked identity, export audit and a close warning are implemented; loan CSV export is also present. macOS native Quit and window close were exercised; close with session data prompted before exit. Full export parity, Windows close-flow and large export verification remain. Local/offline architecture requires security testing. |
 | D13 performance | Not complete | Local synthetic benchmark below is preliminary. A synthetic 1m-row Mac import was measured; Windows, 500 MB, large XLSX/export and clean-machine measurements remain. |
 | D14 acceptance | Not complete | See acceptance matrix below; no full AC has been signed off. |
-| D15 release | Partial | v0.1.6 GitHub prerelease contains Apple Silicon and Intel DMGs, a Windows x64 EXE, and an MSI. All three native build runners and the release publish job succeeded; each runner also passed the backend tests. v0.1.5 had failed its Windows test because a CSV iterator kept the source file open after an injected parsing error; v0.1.6 closes it and includes the regression coverage. Builds are unsigned and macOS is not notarized; clean-machine installs and release gate remain unverified. |
+| D15 release | Partial | v0.1.8 GitHub prerelease contains Apple Silicon and Intel DMGs, a Windows x64 EXE, and an MSI. All three native build runners, their backend test steps, and release publishing succeeded (run 47662496686). The actual Apple Silicon DMG was downloaded, mounted, launched, and reached “Layanan lokal siap”; the app menu Quit closed it. Windows installer execution, clean-machine installs, code signing and macOS notarization remain unverified; release gate remains open. |
 | D16 risks | Open | Data semantics, full parity, secure lifecycle, performance and native release risks remain. |
 | D17 decisions and assumptions | Partial | Session reset, no app login/Monitoring and public-link model are represented; outstanding domain assumptions require reconciliation and owner review. |
 
@@ -46,7 +46,7 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 
 | AC | Status and evidence |
 |---|---|
-| 01 | Not run: clean native installs/start/close/reopen on both operating systems. |
+| 01 | Partial: downloaded v0.1.8 Apple Silicon DMG starts the local service and presents the upload dashboard; native Quit closes the empty session. Clean-machine install/reopen and Windows native start/close remain unverified. |
 | 02 | Partial: recursive scanner exists; no complete mixed-folder native test. |
 | 03 | Partial: automated valid/corrupt CSV batch test confirms independent commits; complete counts and UI not verified. |
 | 04 | Partial: a synthetic two-part replacement test confirms only the selected part is superseded and failed replacement rolls back; full lineage UI and native E2E remain. |
@@ -58,7 +58,7 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 | 12 | Not run: web versus desktop golden-data reconciliation. |
 | 13 | Partial: XLSX sheets split at Excel row limit; exceeding that limit has not been tested. |
 | 14 | Partial: wrong-token, origin and Host checks are covered by TestClient; native/local-origin and arbitrary-path threat tests remain. |
-| 15 | Partial: dashboard XLSX and close warning exist; native save/close/reopen and cleanup remain unverified. |
+| 15 | Partial: dashboard XLSX and close warning exist; on macOS, close with imported synthetic data prompted to export first and native Quit closed the empty session. Save/close/reopen cleanup and Windows lifecycle remain unverified. |
 | 16 | Partial: mocked public SharePoint discovery tests; live Anyone link and offline end-to-end tests not run. |
 
 ## Validation in this audit
@@ -70,6 +70,8 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 On a MacBook Air M4, 16 GB RAM, macOS 27.2.1, a generated CSV of 100,000 identical synthetic rows was imported into an isolated temporary session. Timing starts immediately before the commit call and excludes manual review, but includes commit-time file checks and analysis. The previous 500-row parameter batching took 77.15 seconds; the revised streaming CSV staging plus DuckDB bulk COPY took 0.95 seconds, with 100,000 stored rows asserted. Three subsequent dashboard queries together took 0.06 seconds. These are single local measurements with highly repetitive data, not a cross-platform SLA or proof of bounded peak memory/disk at 500 MB. Tests for realistic data, large XLSX, 1m rows, Windows and UI responsiveness remain required.
 
 ## Work after the audit
+
+For v0.1.8, the GitHub prerelease workflow completed successfully on Apple Silicon, Intel macOS, and Windows x64. All three runners passed the backend test step; the release contains `Nominatif.Analyst_0.1.8_aarch64.dmg`, `Nominatif.Analyst_0.1.8_x64.dmg`, `Nominatif.Analyst_0.1.8_x64-setup.exe`, and the Windows MSI. The Apple Silicon DMG was downloaded from that release, its disk image checksums verified by macOS, and the app launched to the ready local service screen. The app menu exposes Quit and selecting it closed the process. The app is unsigned and macOS is not notarized, so this is not a clean-machine installation result. Windows native launch and the SharePoint live Anyone-link flow have not been verified.
 
 The desktop adds a dashboard XLSX export, a close warning, a searchable loan list with basic create/edit/delete and session submission history/deletion. The export includes all matching borrower pages and all loan rows for the selected month, masks borrower identity, escapes spreadsheet formulas, splits long borrower/lender/loan sheets, saves atomically and refuses to overwrite source files. Automated synthetic tests cover 206 borrower rows, source protection and submission deletion. Full feature parity, native installer and large-file end-to-end verification remain open.
 
