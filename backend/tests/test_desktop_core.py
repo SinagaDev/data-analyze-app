@@ -38,6 +38,14 @@ class DesktopCoreTests(unittest.TestCase):
         return main.imports_commit(main.CommitRequest(files=[{'path': str(path), 'platform_name': platform,
             'reporting_period': '2026-10-01', 'expected_sha256': main.safe_candidate(str(path))['sha256']}]))
 
+    def insert_loans(self, rows):
+        from uuid import uuid4
+        with main.database_connection() as db:
+            for row in rows:
+                db.execute("""INSERT INTO submissions(submission_id,file_id,reporting_period,platform_name,sha256,source_rows,accepted_rows,status)
+                              VALUES (?,?,?,?,?,1,1,'committed')""", [row[0], str(uuid4()), row[16], row[2], str(uuid4())])
+            db.executemany('INSERT INTO loans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', rows)
+
     def test_import_formula_boundaries_and_analysis_agree(self):
         path = self.create_csv('001_OKT26.csv', [
             ['Lender', '1234560101900001', '100', '1', '90'],
@@ -122,6 +130,37 @@ class DesktopCoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Hapus Buku'):
             main.iter_source_rows(path, 'Hapus Buku')
 
+    def test_replacing_one_part_preserves_other_part_and_old_version(self):
+        from uuid import UUID
+        first = self.create_csv('part1.csv', [['Lender', '1234560101900001', '100', '1', '0']])
+        second = self.create_csv('part2.csv', [['Lender', '1234560101900001', '200', '2', '0']])
+        replacement = self.create_csv('part1-new.csv', [['Lender', '1234560101900001', '300', '3', '91']])
+        sid = self.commit(first, 'A')['items'][0]['submission_id']
+        self.assertEqual(self.commit(second, 'A')['committed'], 1)
+        payload = {'path': str(replacement), 'platform_name': 'A', 'reporting_period': '2026-10-01',
+                   'expected_sha256': main.safe_candidate(str(replacement))['sha256'], 'replaces_submission_id': sid}
+        result = main.imports_commit(main.CommitRequest(files=[payload]))
+        self.assertEqual(result['committed'], 1, result)
+        self.assertEqual(main.dashboard_summary(date(2026, 10, 1))['platforms'][0]['outstanding_amount'], 500)
+        self.assertEqual(main.list_loans(date(2026, 10, 1))['total'], 2)
+        history = main.list_submissions()['items']
+        self.assertEqual(next(item for item in history if item['submission_id'] == sid)['status'], 'superseded')
+        self.assertEqual(next(item for item in history if item['submission_id'] == result['items'][0]['submission_id'])['replaces_submission_id'], sid)
+        self.assertTrue(main.loan_source(UUID(sid), 2)['source_available'])
+        self.assertTrue(first.exists())
+        with self.assertRaises(HTTPException): main.delete_submission(UUID(sid))
+
+    def test_failed_replacement_leaves_previous_version_active(self):
+        first = self.create_csv('old.csv', [['Lender', '1234560101900001', '100', '1', '0']])
+        new = self.create_csv('new.csv', [['Lender', '1234560101900001', '300', '3', '91']])
+        sid = self.commit(first, 'A')['items'][0]['submission_id']
+        result = main.imports_commit(main.CommitRequest(files=[{'path': str(new), 'platform_name': 'B',
+            'reporting_period': '2026-10-01', 'expected_sha256': main.safe_candidate(str(new))['sha256'],
+            'replaces_submission_id': sid}]))
+        self.assertEqual(result['failed'], 1)
+        self.assertEqual(main.list_submissions()['items'][0]['status'], 'committed')
+        self.assertEqual(main.dashboard_summary(date(2026, 10, 1))['platforms'][0]['outstanding_amount'], 100)
+
     def test_borrower_strict_thresholds_and_kol_differences(self):
         from uuid import uuid4
         rows = []
@@ -137,8 +176,7 @@ class DesktopCoreTests(unittest.TestCase):
         add('across', 'A', 1, 1)
         add('across', 'B', 1, 2)
         add('unknown', 'A', 1, None)
-        with main.database_connection() as db:
-            db.executemany('INSERT INTO loans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', rows)
+        self.insert_loans(rows)
         data = main.borrower_exposures(date(2026, 10, 1))
         items = {item['borrower_name']: item for item in data['items']}
         self.assertNotIn('exact', items)
@@ -187,10 +225,9 @@ class DesktopCoreTests(unittest.TestCase):
         from uuid import uuid4
         path = self.create_csv('source.csv', [['=bad()', '1234560101900001', '100', '3', '91']])
         self.assertEqual(self.commit(path)['committed'], 1)
-        with main.database_connection() as db:
-            rows = [(str(uuid4()), 1, 'A', None, None, 'Lender', f'key{i}', '••••1234', f'Borrower {i}',
-                     None, None, None, 0, 1, 3, 'fixture.csv', date(2026, 10, 1)) for i in range(205)]
-            db.executemany('INSERT INTO loans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', rows)
+        rows = [(str(uuid4()), 1, 'A', None, None, 'Lender', f'key{i}', '••••1234', f'Borrower {i}',
+                 None, None, None, 0, 1, 3, 'fixture.csv', date(2026, 10, 1)) for i in range(205)]
+        self.insert_loans(rows)
         destination = self.root.parent / f'{uuid4()}.xlsx'
         try:
             result = main.export_dashboard(main.ExportRequest(path=str(destination), reporting_period='2026-10-01'))
@@ -319,8 +356,7 @@ class DesktopCoreTests(unittest.TestCase):
         for platform, quality in [('A, Inc', 1), ('B', 3)]:
             rows.append((str(uuid4()), 1, platform, 'lender', None, 'Lender', 'same-key', '••••0001', 'Borrower',
                          None, None, None, 91, 100, quality, 'sample.csv', date(2026, 10, 1)))
-        with main.database_connection() as db:
-            db.executemany('INSERT INTO loans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', rows)
+        self.insert_loans(rows)
         scope = dumps(['A, Inc'])
         self.assertEqual([p['platform_name'] for p in main.dashboard_summary(date(2026, 10, 1), scope)['platforms']], ['A, Inc'])
         self.assertEqual([p['platform_name'] for p in main.lender_kol_distribution(date(2026, 10, 1), scope)['items']], ['A, Inc'])
@@ -353,8 +389,7 @@ class DesktopCoreTests(unittest.TestCase):
         for i in range(51):
             rows.append((str(uuid4()), 1, 'A', f'id{i}', None, f'Lender {i}', 'borrower', '••••0001', 'Borrower',
                          None, None, None, 0, 10000 if i == 0 else 1, 1, 'fixture.csv', date(2026, 10, 1)))
-        with main.database_connection() as db:
-            db.executemany('INSERT INTO loans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', rows)
+        self.insert_loans(rows)
         result = main.lender_kol_distribution(date(2026, 10, 1))
         self.assertEqual(len(result['items']), 51)
         self.assertEqual(len(result['display_items']), 2)

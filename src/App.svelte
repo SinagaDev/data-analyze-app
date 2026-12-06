@@ -204,7 +204,7 @@
 
   let view: 'dashboard' | 'loans' | 'submissions' = 'dashboard'
   type Loan = { platform_name: string; lender_name: string | null; borrower_name: string | null; borrower_ref: string | null; loan_id: string | null; outstanding_amount: string | null; quality_code: number | null; days_past_due: number | null; source_file: string; source_row_no: number; submission_id: string; contract_no: string | null; credit_grade: string | null }
-  type Submission = { submission_id: string; platform_name: string; reporting_period: string; file_name: string; accepted_rows: number; created_at: string }
+  type Submission = { submission_id: string; platform_name: string; reporting_period: string; file_name: string; accepted_rows: number; created_at: string; status: string; replaces_submission_id: string | null }
   let loans: Loan[] = []
   let loanTotal = 0
   let loanOffset = 0
@@ -223,6 +223,14 @@
   async function loadSubmissions() {
     try { submissions = (await api<{items: Submission[]}>('/submissions')).items }
     catch (error) { serviceError = error instanceof Error ? error.message : 'Submission gagal dimuat.' }
+  }
+
+  function chooseReplacement(item: Candidate) {
+    const target = submissions.find(sub => sub.submission_id === item.replaces_submission_id)
+    if (target) {
+      item.platform_name = target.platform_name
+      item.reporting_period = target.reporting_period.slice(0, 7)
+    }
   }
 
   async function setView(next: typeof view) {
@@ -259,7 +267,7 @@
 
   function editLoan(loan?: Loan) {
     editingLoan = loan ?? null
-    loanForm = { submission_id: loan?.submission_id ?? submissions[0]?.submission_id ?? '', lender_name: loan?.lender_name ?? '', borrower_name: loan?.borrower_name ?? '', borrower_identity_no: '', loan_id: loan?.loan_id ?? '', contract_no: loan?.contract_no ?? '', credit_grade: loan?.credit_grade ?? '', days_past_due: loan?.days_past_due?.toString() ?? '', outstanding_amount: loan?.outstanding_amount?.toString() ?? '', quality_code: loan?.quality_code?.toString() ?? '' }
+    loanForm = { submission_id: loan?.submission_id ?? submissions.find(item => item.status === 'committed')?.submission_id ?? '', lender_name: loan?.lender_name ?? '', borrower_name: loan?.borrower_name ?? '', borrower_identity_no: '', loan_id: loan?.loan_id ?? '', contract_no: loan?.contract_no ?? '', credit_grade: loan?.credit_grade ?? '', days_past_due: loan?.days_past_due?.toString() ?? '', outstanding_amount: loan?.outstanding_amount?.toString() ?? '', quality_code: loan?.quality_code?.toString() ?? '' }
     loanDialog = true
   }
 
@@ -301,6 +309,7 @@
     statusMessage = ''
     try {
       const result = await api<{ items: Candidate[]; scanned_directories: number; skipped: number }>('/imports/sharepoint', { method: 'POST', body: JSON.stringify({ url: sharepointUrl.trim() }) })
+      await loadSubmissions()
       candidates = result.items.map(item => ({ ...item, reporting_period: item.period_hint ?? '', platform_name: '' }))
       selected = new Set(result.items.filter(item => item.status === 'ready').map(item => item.path))
       statusMessage = `${result.items.length} file ditemukan dari folder publik.`
@@ -319,6 +328,7 @@
       const result = await api<{ items: Candidate[]; scanned_directories: number; skipped: number }>('/imports/discover', {
         method: 'POST', body: JSON.stringify({ paths }),
       })
+      await loadSubmissions()
       candidates = result.items
       candidates = candidates.map(item => ({ ...item, reporting_period: item.period_hint ?? '', platform_name: '' }))
       selected = new Set(result.items.filter(item => item.status === 'ready').map(item => item.path))
@@ -362,7 +372,7 @@
     try {
       const started = await api<{ job_id: string }>('/jobs/import', {
         method: 'POST', body: JSON.stringify({ files: files.map(item => ({
-          path: item.path, expected_sha256: item.sha256, platform_name: item.platform_name?.trim(), reporting_period: `${item.reporting_period}-01`, sheet_name: item.selected_sheet || null,
+          path: item.path, expected_sha256: item.sha256, platform_name: item.platform_name?.trim(), reporting_period: `${item.reporting_period}-01`, sheet_name: item.selected_sheet || null, replaces_submission_id: item.replaces_submission_id || null,
         })) }),
       })
       importJobId = started.job_id
@@ -454,8 +464,8 @@
 
     {#if candidates.length}
       <section class="card"><div class="card-head"><div><h3>Tinjau file yang ditemukan</h3><p>Pilih file untuk melanjutkan. Platform dan periode harus diperiksa sebelum data disimpan.</p></div><button class="primary" onclick={prepareImport} disabled={busy || selected.size === 0}>{busy ? 'Memproses…' : `Tinjau ${selected.size} file`}</button></div>
-        <div class="table-wrap"><table><thead><tr><th></th><th>File</th><th>Sheet</th><th>Perkiraan platform</th><th>Periode</th><th>Ukuran</th><th>Status</th></tr></thead><tbody>
-          {#each candidates as item (item.path)}<tr><td><input type="checkbox" checked={selected.has(item.path)} disabled={item.status !== 'ready'} onchange={() => toggle(item.path)} aria-label={`Pilih ${item.file_name}`} /></td><td><strong>{item.file_name}</strong><small>{item.relative_path}</small></td><td>{#if item.sheets?.length}<select class="meta-input" bind:value={item.selected_sheet} aria-label={`Sheet ${item.file_name}`}><option value="">Otomatis</option>{#each item.sheets as sheet}<option value={sheet}>{sheet}</option>{/each}</select>{:else}—{/if}</td><td><input class="meta-input" bind:value={item.platform_name} placeholder={item.platform_hint ?? 'Pilih platform'} aria-label={`Platform ${item.file_name}`} /></td><td><input class="meta-input month" type="month" bind:value={item.reporting_period} aria-label={`Periode ${item.file_name}`} /></td><td>{(item.size_bytes / 1024 / 1024).toFixed(1)} MB</td><td><span class:good={item.status === 'ready'} class="pill">{item.message ?? item.status}</span></td></tr>{/each}
+        <div class="table-wrap"><table><thead><tr><th></th><th>File</th><th>Sheet</th><th>Bagian yang diganti</th><th>Perkiraan platform</th><th>Periode</th><th>Ukuran</th><th>Status</th></tr></thead><tbody>
+          {#each candidates as item (item.path)}<tr><td><input type="checkbox" checked={selected.has(item.path)} disabled={item.status !== 'ready'} onchange={() => toggle(item.path)} aria-label={`Pilih ${item.file_name}`} /></td><td><strong>{item.file_name}</strong><small>{item.relative_path}</small></td><td>{#if item.sheets?.length}<select class="meta-input" bind:value={item.selected_sheet} aria-label={`Sheet ${item.file_name}`}><option value="">Otomatis</option>{#each item.sheets as sheet}<option value={sheet}>{sheet}</option>{/each}</select>{:else}—{/if}</td><td><select class="meta-input" bind:value={item.replaces_submission_id} onchange={() => chooseReplacement(item)} aria-label={`Bagian diganti ${item.file_name}`}><option value="">Bagian baru</option>{#each submissions.filter(sub => sub.status === "committed") as sub}<option value={sub.submission_id}>{sub.file_name} · {sub.platform_name} · {sub.reporting_period.slice(0,7)}</option>{/each}</select></td><td><input class="meta-input" bind:value={item.platform_name} placeholder={item.platform_hint ?? 'Pilih platform'} aria-label={`Platform ${item.file_name}`} /></td><td><input class="meta-input month" type="month" bind:value={item.reporting_period} aria-label={`Periode ${item.file_name}`} /></td><td>{(item.size_bytes / 1024 / 1024).toFixed(1)} MB</td><td><span class:good={item.status === 'ready'} class="pill">{item.message ?? item.status}</span></td></tr>{/each}
         </tbody></table></div>
       </section>
     {:else if !dashboard?.platforms.length}
@@ -463,14 +473,14 @@
     {/if}
 
     {:else if view === 'loans'}
-      <section class="analysis-section"><div class="section-heading"><div><h2>Data pinjaman</h2><p>Pencarian dan rincian berdasarkan periode, identitas ditampilkan tersamarkan.</p></div><button class="primary" onclick={() => editLoan()} disabled={!submissions.length || busy}>Tambah pinjaman</button></div>
+      <section class="analysis-section"><div class="section-heading"><div><h2>Data pinjaman</h2><p>Pencarian dan rincian berdasarkan periode, identitas ditampilkan tersamarkan.</p></div><button class="primary" onclick={() => editLoan()} disabled={!submissions.some(item => item.status === 'committed') || busy}>Tambah pinjaman</button></div>
         <div class="borrower-filters"><input type="month" bind:value={dashboardMonth} onchange={() => { loanOffset = 0; loadLoans() }} aria-label="Periode pinjaman" /><input bind:value={loanSearch} placeholder="Cari platform, lender, borrower atau ID pinjaman" aria-label="Cari pinjaman" onkeydown={(event) => { if (event.key === 'Enter') { loanOffset = 0; loadLoans() } }} /><button class="secondary" onclick={() => { loanOffset = 0; loadLoans() }}>Cari</button></div>
         <div class="table-wrap"><table><thead><tr><th>Platform</th><th>Lender</th><th>Borrower</th><th>ID pinjaman</th><th>Outstanding</th><th>KOL / DPD</th><th>Sumber</th><th>Aksi</th></tr></thead><tbody>{#each loans as loan}<tr><td>{loan.platform_name}</td><td>{loan.lender_name ?? '—'}</td><td>{loan.borrower_name ?? '—'}<small>{loan.borrower_ref ?? 'Tidak dapat dicocokkan'}</small></td><td>{loan.loan_id ?? '—'}</td><td>{loan.outstanding_amount == null ? 'N/A' : `Rp ${Number(loan.outstanding_amount).toLocaleString('id-ID')}`}</td><td>{loan.quality_code ?? '—'} / {loan.days_past_due ?? '—'}</td><td>{loan.source_file}<small>Baris {loan.source_row_no}</small></td><td><button class="secondary" onclick={() => showSource(loan)} disabled={busy}>Sumber</button> <button class="secondary" onclick={() => editLoan(loan)} disabled={busy}>Ubah</button> <button class="secondary" onclick={() => deleteLoan(loan)} disabled={busy}>Hapus</button></td></tr>{/each}</tbody></table></div>
         <div class="pagination"><span>{loanTotal.toLocaleString('id-ID')} pinjaman</span><div><button class="secondary" disabled={loanOffset === 0} onclick={() => { loanOffset = Math.max(0, loanOffset - 50); loadLoans() }}>Sebelumnya</button><button class="secondary" disabled={loanOffset + 50 >= loanTotal} onclick={() => { loanOffset += 50; loadLoans() }}>Berikutnya</button></div></div>
       </section>
     {:else}
       <section class="analysis-section"><div class="section-heading"><div><h2>Submission sesi ini</h2><p>Menghapus submission hanya menghapus data dari sesi, bukan file sumber.</p></div></div>
-        <div class="table-wrap"><table><thead><tr><th>File</th><th>Platform</th><th>Periode</th><th>Baris</th><th>Diimpor</th><th></th></tr></thead><tbody>{#each submissions as item (item.submission_id)}<tr><td>{item.file_name}</td><td>{item.platform_name}</td><td>{item.reporting_period.slice(0,7)}</td><td>{item.accepted_rows.toLocaleString('id-ID')}</td><td>{new Date(item.created_at).toLocaleString('id-ID')}</td><td><button class="secondary" disabled={busy} onclick={() => deleteSubmission(item)}>Hapus</button></td></tr>{/each}</tbody></table></div>
+        <div class="table-wrap"><table><thead><tr><th>File</th><th>Platform</th><th>Periode</th><th>Baris</th><th>Status</th><th>Diimpor</th><th></th></tr></thead><tbody>{#each submissions as item (item.submission_id)}<tr><td>{item.file_name}</td><td>{item.platform_name}</td><td>{item.reporting_period.slice(0,7)}</td><td>{item.accepted_rows.toLocaleString('id-ID')}</td><td>{item.status === 'committed' ? 'Aktif' : 'Digantikan'}</td><td>{new Date(item.created_at).toLocaleString('id-ID')}</td><td><button class="secondary" disabled={busy || item.status !== 'committed'} onclick={() => deleteSubmission(item)}>Hapus</button></td></tr>{/each}</tbody></table></div>
       </section>
     {/if}
 
@@ -483,7 +493,7 @@
     <dialog open class="confirm-modal" aria-labelledby="confirm-title">
       <div class="eyebrow">KONFIRMASI IMPOR</div><h2 id="confirm-title">Simpan file terpilih?</h2>
       <p>{selected.size} file akan disimpan ke sesi lokal setelah lulus pemeriksaan. Periksa jumlah baris, platform dan periode berikut. File sumber tidak diubah.</p>
-      <ul class="review-list">{#each reviewRows.filter(row => selected.has(row.path)) as row (row.path)}<li><strong>{row.file_name}{row.sheet_name ? ` · ${row.sheet_name}` : ''}</strong><span>{candidates.find(item => item.path === row.path)?.platform_name || 'Platform belum diisi'} · {candidates.find(item => item.path === row.path)?.reporting_period || 'Periode belum diisi'} · {row.accepted_rows.toLocaleString('id-ID')} baris siap</span>{#if row.warnings.length}<small>{row.warnings.length} peringatan · {row.warnings.map(warning => `baris ${warning.row}: ${warning.reason}`).join('; ')}</small>{/if}</li>{/each}</ul>
+      <ul class="review-list">{#each reviewRows.filter(row => selected.has(row.path)) as row (row.path)}<li><strong>{row.file_name}{row.sheet_name ? ` · ${row.sheet_name}` : ''}</strong><span>{candidates.find(item => item.path === row.path)?.platform_name || 'Platform belum diisi'} · {candidates.find(item => item.path === row.path)?.reporting_period || 'Periode belum diisi'} · {row.accepted_rows.toLocaleString('id-ID')} baris siap</span>{#if candidates.find(item => item.path === row.path)?.replaces_submission_id}<small>Mengganti: {submissions.find(sub => sub.submission_id === candidates.find(item => item.path === row.path)?.replaces_submission_id)?.file_name ?? 'submission tidak ditemukan'}</small>{:else}<small>Bagian baru</small>{/if}{#if row.warnings.length}<small>{row.warnings.length} peringatan · {row.warnings.map(warning => `baris ${warning.row}: ${warning.reason}`).join('; ')}</small>{/if}</li>{/each}</ul>
       <div class="confirm-actions"><button class="secondary" onclick={() => reviewOpen = false} disabled={busy}>Kembali</button><button class="primary" onclick={commitImport} disabled={busy}>{busy ? 'Menyimpan…' : 'Konfirmasi & impor'}</button></div>
     </dialog>
   </div>
@@ -505,7 +515,7 @@
       <p>Data berubah hanya pada sesi lokal. NIK kosong saat mengubah berarti identitas lama tetap digunakan.</p>
       {#if serviceError}<div class="alert">{serviceError}</div>{/if}
       <div class="loan-form">
-        <label>Submission<select bind:value={loanForm.submission_id} disabled={!!editingLoan}>{#each submissions as item}<option value={item.submission_id}>{item.file_name} · {item.platform_name} · {item.reporting_period.slice(0,7)}</option>{/each}</select></label>
+        <label>Submission<select bind:value={loanForm.submission_id} disabled={!!editingLoan}>{#each submissions.filter(item => item.status === 'committed') as item}<option value={item.submission_id}>{item.file_name} · {item.platform_name} · {item.reporting_period.slice(0,7)}</option>{/each}</select></label>
         <label>Nama lender<input bind:value={loanForm.lender_name} /></label><label>Nama borrower<input bind:value={loanForm.borrower_name} /></label>
         <label>NIK<input bind:value={loanForm.borrower_identity_no} inputmode="numeric" maxlength="16" /></label>
         <label>ID pinjaman<input bind:value={loanForm.loan_id} /></label><label>Nomor kontrak<input bind:value={loanForm.contract_no} /></label>

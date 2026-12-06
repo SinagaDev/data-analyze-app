@@ -101,7 +101,7 @@ def initialize_session() -> None:
                 submission_id UUID PRIMARY KEY, file_id UUID NOT NULL, reporting_period DATE NOT NULL,
                 platform_name VARCHAR NOT NULL, sha256 VARCHAR NOT NULL, source_rows UBIGINT NOT NULL,
                 accepted_rows UBIGINT NOT NULL, status VARCHAR NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, replaces_submission_id UUID
             );
             CREATE TABLE loans (
                 submission_id UUID NOT NULL, source_row_no UBIGINT NOT NULL, platform_name VARCHAR NOT NULL,
@@ -115,6 +115,8 @@ def initialize_session() -> None:
                 submission_id UUID NOT NULL, source_row_no UBIGINT NOT NULL, source_values JSON NOT NULL, sheet_name VARCHAR,
                 PRIMARY KEY (submission_id, source_row_no)
             );
+            CREATE VIEW current_loans AS SELECT l.* FROM loans l JOIN submissions s
+                ON s.submission_id=l.submission_id WHERE s.status='committed';
             CREATE TABLE analysis_runs (
                 run_id UUID PRIMARY KEY, reporting_period DATE NOT NULL, status VARCHAR NOT NULL,
                 input_fingerprint VARCHAR NOT NULL, platforms_json VARCHAR NOT NULL DEFAULT '[]', summary_json JSON, started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -358,6 +360,7 @@ class LoanInput(BaseModel):
 class CommitFile(CandidateMetadata):
     expected_sha256: str = Field(min_length=64, max_length=64)
     sheet_name: str | None = Field(default=None, max_length=255)
+    replaces_submission_id: uuid.UUID | None = None
 
 
 class CommitRequest(BaseModel):
@@ -416,18 +419,21 @@ def session_status():
 def list_submissions():
     with DB_LOCK, database_connection() as db:
         rows = db.execute("""SELECT s.submission_id, s.platform_name, s.reporting_period, f.file_name,
-            s.accepted_rows, s.status, s.created_at FROM submissions s
+            s.accepted_rows, s.status, s.created_at, s.replaces_submission_id FROM submissions s
             JOIN source_files f ON f.file_id=s.file_id ORDER BY s.created_at DESC""").fetchall()
     return {"items": [{"submission_id": str(row[0]), "platform_name": row[1], "reporting_period": row[2].isoformat(),
-                       "file_name": row[3], "accepted_rows": row[4], "status": row[5], "created_at": row[6].isoformat() + 'Z'} for row in rows]}
+                       "file_name": row[3], "accepted_rows": row[4], "status": row[5], "created_at": row[6].isoformat() + 'Z',
+                       "replaces_submission_id": str(row[7]) if row[7] else None} for row in rows]}
 
 
 @app.delete("/api/v1/submissions/{submission_id}")
 def delete_submission(submission_id: uuid.UUID):
     with DB_LOCK, database_connection() as db:
-        row = db.execute("SELECT reporting_period FROM submissions WHERE submission_id=?", [str(submission_id)]).fetchone()
+        row = db.execute("SELECT reporting_period, status FROM submissions WHERE submission_id=?", [str(submission_id)]).fetchone()
         if not row:
             raise HTTPException(404, "Submission tidak ditemukan.")
+        if row[1] != 'committed':
+            raise HTTPException(409, "Versi yang sudah digantikan dipertahankan untuk riwayat sesi.")
         period = row[0]
         db.execute("BEGIN TRANSACTION")
         try:
@@ -437,7 +443,7 @@ def delete_submission(submission_id: uuid.UUID):
             db.execute("DELETE FROM analysis_runs WHERE reporting_period=?", [period])
             db.execute("INSERT INTO audit_events VALUES (?, 'submission_deleted', ?, current_timestamp)",
                        [str(uuid.uuid4()), json.dumps({"submission_id": str(submission_id), "period": period.isoformat()})])
-            remaining = db.execute("SELECT count(*) FROM submissions WHERE reporting_period=?", [period]).fetchone()[0]
+            remaining = db.execute("SELECT count(*) FROM submissions WHERE status='committed' AND reporting_period=?", [period]).fetchone()[0]
             db.execute("COMMIT")
         except Exception:
             db.execute("ROLLBACK")
@@ -454,9 +460,9 @@ def list_loans(reporting_period: date, search: str = "", limit: int = 50, offset
     where = "reporting_period=? AND (lower(coalesce(borrower_name,'')) LIKE ? OR lower(coalesce(lender_name,'')) LIKE ? OR lower(coalesce(loan_id,'')) LIKE ? OR lower(platform_name) LIKE ?)"
     params = [reporting_period, query, query, query, query]
     with DB_LOCK, database_connection() as db:
-        total = db.execute(f"SELECT count(*) FROM loans WHERE {where}", params).fetchone()[0]
+        total = db.execute(f"SELECT count(*) FROM current_loans WHERE {where}", params).fetchone()[0]
         rows = db.execute(f"""SELECT platform_name, lender_name, borrower_name, borrower_ref, loan_id,
-            outstanding_amount, quality_code, days_past_due, source_file, source_row_no, submission_id, contract_no, credit_grade FROM loans WHERE {where}
+            outstanding_amount, quality_code, days_past_due, source_file, source_row_no, submission_id, contract_no, credit_grade FROM current_loans WHERE {where}
             ORDER BY platform_name, submission_id, source_row_no LIMIT ? OFFSET ?""", [*params, limit, offset]).fetchall()
     return {"total": total, "items": [{"platform_name": r[0], "lender_name": r[1], "borrower_name": r[2],
         "borrower_ref": r[3], "loan_id": r[4], "outstanding_amount": str(r[5]) if r[5] is not None else None,
@@ -470,7 +476,7 @@ def create_loan(payload: LoanInput):
         raise HTTPException(422, "ID pinjaman atau nomor kontrak wajib diisi.")
     sid = str(payload.submission_id)
     with DB_LOCK, database_connection() as db:
-        submission = db.execute("SELECT platform_name, reporting_period FROM submissions WHERE submission_id=?", [sid]).fetchone()
+        submission = db.execute("SELECT platform_name, reporting_period FROM submissions WHERE status='committed' AND submission_id=?", [sid]).fetchone()
         if not submission:
             raise HTTPException(404, "Submission tidak ditemukan.")
         key, ref = borrower_identity_hash(payload.borrower_identity_no, None)
@@ -499,7 +505,7 @@ def update_loan(submission_id: uuid.UUID, row_no: int, payload: LoanInput):
         raise HTTPException(422, "Submission harus sesuai dan ID pinjaman atau nomor kontrak wajib diisi.")
     sid = str(submission_id)
     with DB_LOCK, database_connection() as db:
-        existing = db.execute("SELECT reporting_period FROM loans WHERE submission_id=? AND source_row_no=?", [sid, row_no]).fetchone()
+        existing = db.execute("SELECT reporting_period FROM current_loans WHERE submission_id=? AND source_row_no=?", [sid, row_no]).fetchone()
         if not existing:
             raise HTTPException(404, "Pinjaman tidak ditemukan.")
         db.execute("BEGIN TRANSACTION")
@@ -526,7 +532,7 @@ def update_loan(submission_id: uuid.UUID, row_no: int, payload: LoanInput):
 def delete_loan(submission_id: uuid.UUID, row_no: int):
     sid = str(submission_id)
     with DB_LOCK, database_connection() as db:
-        existing = db.execute("SELECT reporting_period FROM loans WHERE submission_id=? AND source_row_no=?", [sid, row_no]).fetchone()
+        existing = db.execute("SELECT reporting_period FROM current_loans WHERE submission_id=? AND source_row_no=?", [sid, row_no]).fetchone()
         if not existing:
             raise HTTPException(404, "Pinjaman tidak ditemukan.")
         db.execute("BEGIN TRANSACTION")
@@ -847,6 +853,10 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                     raise ValueError("Isi file sudah diimpor dalam sesi ini.")
                 db.execute("BEGIN TRANSACTION")
                 try:
+                    if meta.replaces_submission_id:
+                        previous = db.execute("SELECT platform_name, reporting_period, status FROM submissions WHERE submission_id=?", [str(meta.replaces_submission_id)]).fetchone()
+                        if not previous or previous[2] != 'committed' or previous[0] != meta.platform_name or previous[1] != meta.reporting_period:
+                            raise ValueError("Submission pengganti tidak aktif atau platform/periode tidak sesuai.")
                     count = 0
                     source_rows = 0
                     null_marker = f"__NULL_{uuid.uuid4().hex}__"
@@ -899,8 +909,14 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                         raise ValueError("Tidak ada baris data yang dapat diimpor.")
                     db.execute("INSERT INTO source_files VALUES (?, ?, ?, ?, ?, ?, 'ready', ?, ?, current_timestamp)",
                         [file_id, str(source), source.name, source.name, stat_after.st_size, digest, meta.reporting_period, meta.platform_name.strip()])
-                    db.execute("INSERT INTO submissions VALUES (?, ?, ?, ?, ?, ?, ?, 'committed', current_timestamp)",
-                        [submission_id, file_id, meta.reporting_period, meta.platform_name.strip(), digest, source_rows, count])
+                    if meta.replaces_submission_id:
+                        db.execute("UPDATE submissions SET status='superseded' WHERE submission_id=?", [str(meta.replaces_submission_id)])
+                        db.execute("DELETE FROM analysis_runs WHERE reporting_period=?", [meta.reporting_period])
+                    db.execute("""INSERT INTO submissions(submission_id, file_id, reporting_period, platform_name, sha256,
+                        source_rows, accepted_rows, status, created_at, replaces_submission_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, 'committed', current_timestamp, ?)""",
+                        [submission_id, file_id, meta.reporting_period, meta.platform_name.strip(), digest, source_rows, count,
+                         str(meta.replaces_submission_id) if meta.replaces_submission_id else None])
                     db.execute("INSERT INTO audit_events VALUES (?, 'import_committed', ?, current_timestamp)",
                         [str(uuid.uuid4()), json.dumps({"file_name": source.name, "rows": count, "period": meta.reporting_period.isoformat()})])
                     if cancel and cancel.is_set():
@@ -988,7 +1004,7 @@ def run_analysis(reporting_period: date, platforms: list[str] | None = None) -> 
             sum(CASE WHEN days_past_due > 90 THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0),
             sum(CASE WHEN quality_code IN (3,4,5) THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0),
             sum(CASE WHEN quality_code IN (1,2,3,4,5) THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0)
-            FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) GROUP BY platform_name""", [reporting_period, bool(names), names]).fetchall()
+            FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) GROUP BY platform_name""", [reporting_period, bool(names), names]).fetchall()
         summary = [{"platform_name": name, "loan_rows": count, "outstanding_amount": str(total) if total is not None else None,
                     "twp90_amount": str(twp) if twp is not None else None, "npf_gross_amount": str(npf) if npf is not None else None,
                     "valid_kol_outstanding": str(valid) if valid is not None else None} for name, count, total, twp, npf, valid in rows]
@@ -1003,7 +1019,7 @@ def run_analysis(reporting_period: date, platforms: list[str] | None = None) -> 
 def start_analysis(payload: AnalysisRequest):
     names = selected_platforms(json.dumps(payload.platforms))
     with DB_LOCK, database_connection() as db:
-        if not db.execute("SELECT count(*) FROM submissions WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))", [payload.reporting_period, bool(names), names]).fetchone()[0]:
+        if not db.execute("SELECT count(*) FROM submissions WHERE status='committed' AND reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))", [payload.reporting_period, bool(names), names]).fetchone()[0]:
             raise HTTPException(400, "Belum ada submission untuk periode dan platform ini.")
     return run_analysis(payload.reporting_period, names)
 
@@ -1045,7 +1061,7 @@ def dashboard_summary(reporting_period: date, platforms_json: str = ""):
             count(*) FILTER (WHERE quality_code IS NULL) AS missing_kol,
             count(*) FILTER (WHERE outstanding_amount IS NULL) AS missing_amount,
             count(*) FILTER (WHERE outstanding_amount < 0) AS negative_amount
-            FROM loans WHERE reporting_period = ? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
+            FROM current_loans WHERE reporting_period = ? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
             GROUP BY platform_name ORDER BY platform_name""", [reporting_period, bool(names), names]).fetchall()
     platforms = []
     for name, count, outstanding, twp90, npf, valid_kol, missing_dpd, missing_kol, missing_amount, negative_amount in rows:
@@ -1078,7 +1094,7 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
         raise HTTPException(status_code=422, detail="Filter borrower tidak dikenal.")
     query = search.strip().casefold()[:100]
     if query:
-        predicates.append("(lower(coalesce(b.borrower_name,'')) LIKE ? OR lower(coalesce(b.borrower_ref,'')) LIKE ? OR EXISTS (SELECT 1 FROM loans x WHERE x.borrower_match_key=b.match_key AND x.reporting_period=? AND (NOT ? OR x.platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND lower(x.platform_name) LIKE ?))")
+        predicates.append("(lower(coalesce(b.borrower_name,'')) LIKE ? OR lower(coalesce(b.borrower_ref,'')) LIKE ? OR EXISTS (SELECT 1 FROM current_loans x WHERE x.borrower_match_key=b.match_key AND x.reporting_period=? AND (NOT ? OR x.platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND lower(x.platform_name) LIKE ?))")
         params.extend([f"%{query}%", f"%{query}%", reporting_period, bool(names), names, f"%{query}%"])
     filter_sql = " AND " + " AND ".join(predicates) if predicates else ""
     with DB_LOCK, database_connection() as db:
@@ -1088,7 +1104,7 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
                 count(*) AS loan_count, bool_or(quality_code IN (3,4,5)) AS has_bad_kol,
                 count(DISTINCT quality_code) AS kol_count,
                 list_sort(list_distinct(list(quality_code) FILTER (WHERE quality_code IS NOT NULL))) AS quality_codes
-            FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND borrower_match_key IS NOT NULL
+            FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND borrower_match_key IS NOT NULL
             GROUP BY borrower_match_key, platform_name
         ), borrower_summary AS (
             SELECT match_key, min(borrower_ref) AS borrower_ref, min(borrower_name) AS borrower_name, sum(amount) AS total_amount,
@@ -1100,7 +1116,7 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
             FROM borrower_platform GROUP BY match_key
         ), distinct_kols AS (
             SELECT borrower_match_key AS match_key, count(DISTINCT quality_code) AS code_count
-            FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND borrower_match_key IS NOT NULL
+            FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND borrower_match_key IS NOT NULL
             GROUP BY borrower_match_key
         ) SELECT b.match_key, b.borrower_name, b.total_amount, b.positive_platforms, b.has_bad_kol,
             k.code_count, b.platforms, b.borrower_ref, b.within_difference, b.quality_platforms FROM borrower_summary b JOIN distinct_kols k USING(match_key)
@@ -1109,7 +1125,7 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
         total = db.execute(f"SELECT count(*) FROM ({filtered_query}) q", params).fetchone()[0]
         rows = db.execute(filtered_query + " ORDER BY b.total_amount DESC, b.match_key LIMIT ? OFFSET ?",
                           [*params, limit, offset]).fetchall()
-        missing_identity_rows = db.execute("SELECT count(*) FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND borrower_match_key IS NULL", [reporting_period, bool(names), names]).fetchone()[0]
+        missing_identity_rows = db.execute("SELECT count(*) FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND borrower_match_key IS NULL", [reporting_period, bool(names), names]).fetchone()[0]
     items = []
     for match_key, borrower_name, amount, platforms_count, has_bad, code_count, platform_rows, borrower_ref, within_sql, quality_platforms in rows:
         sets = [set(str(code) for code in (item["quality_codes"] or [])) for item in platform_rows]
@@ -1142,14 +1158,14 @@ def _lender_kol_distribution(reporting_period: date, platforms_json: str):
     scope_params = [reporting_period, bool(names), names]
     with DB_LOCK, database_connection() as db:
         platform_totals = {row[0]: row[1] for row in db.execute("""SELECT platform_name, sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0)
-            FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) GROUP BY platform_name""", scope_params).fetchall()}
+            FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) GROUP BY platform_name""", scope_params).fetchall()}
         lender_borrower_counts = {(row[0], row[1]): row[2] for row in db.execute("""WITH keyed AS (
             SELECT platform_name, borrower_match_key, CASE WHEN nullif(trim(lender_id),'') IS NOT NULL THEN 'id:' || trim(lender_id)
                 WHEN nullif(trim(lender_identity_no),'') IS NOT NULL THEN 'identity:' || trim(lender_identity_no)
                 WHEN nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NOT NULL
                     THEN 'name:' || regexp_replace(lower(trim(lender_name)),'[^[:alnum:]]','','g')
                 ELSE 'unassigned' END AS lender_key
-            FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
+            FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
         ) SELECT platform_name, lender_key, count(DISTINCT borrower_match_key) FROM keyed GROUP BY platform_name, lender_key""",
             scope_params).fetchall()}
         rows = db.execute("""WITH keyed AS (
@@ -1162,7 +1178,7 @@ def _lender_kol_distribution(reporting_period: date, platforms_json: str):
                     WHEN nullif(trim(l.lender_identity_no),'') IS NOT NULL THEN 'identity'
                     WHEN nullif(regexp_replace(lower(trim(coalesce(l.lender_name,''))),'[^[:alnum:]]','','g'),'') IS NOT NULL THEN 'name'
                     ELSE 'unassigned' END AS key_type
-            FROM loans l WHERE l.reporting_period=? AND (NOT ? OR l.platform_name IN (SELECT UNNEST(?::VARCHAR[])))
+            FROM current_loans l WHERE l.reporting_period=? AND (NOT ? OR l.platform_name IN (SELECT UNNEST(?::VARCHAR[])))
         ) SELECT platform_name, lender_key, lender_id, lender_name, key_type, quality_code,
             sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0), count(*), count(DISTINCT borrower_match_key)
             FROM keyed GROUP BY platform_name, lender_key, lender_id, lender_name, key_type, quality_code
@@ -1174,7 +1190,7 @@ def _lender_kol_distribution(reporting_period: date, platforms_json: str):
                 AND nullif(trim(lender_identity_no),'') IS NULL
                 AND nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NULL),0) AS unassigned_outstanding,
             count(*) FILTER (WHERE outstanding_amount IS NULL) AS missing_outstanding_rows
-            FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))""", scope_params).fetchone()
+            FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))""", scope_params).fetchone()
     result: dict[tuple[str, str], dict[str, Any]] = {}
     for platform, key, lender_id, lender_name, key_type, kol, amount, loans_count, borrowers in rows:
         platform_total = platform_totals.get(platform) or 0
@@ -1223,7 +1239,7 @@ def _lender_kol_distribution(reporting_period: date, platforms_json: str):
                     WHEN nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NOT NULL
                         THEN 'name:' || regexp_replace(lower(trim(lender_name)),'[^[:alnum:]]','','g')
                     ELSE 'unassigned' END AS lender_key
-                FROM loans WHERE reporting_period=? AND platform_name=?
+                FROM current_loans WHERE reporting_period=? AND platform_name=?
                 ) SELECT count(DISTINCT borrower_match_key) FROM keyed WHERE lender_key IN (SELECT UNNEST(?::VARCHAR[]))""",
                 [reporting_period, platform, keys]).fetchone()[0]
         amount = sum(item["outstanding_amount"] for item in others)
@@ -1258,9 +1274,9 @@ def borrower_loans(reporting_period: date, borrower_key: str, platforms_json: st
     where = "reporting_period=? AND borrower_match_key=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))"
     params = [reporting_period, borrower_key, bool(names), names]
     with DB_LOCK, database_connection() as db:
-        total = db.execute(f"SELECT count(*) FROM loans WHERE {where}", params).fetchone()[0]
+        total = db.execute(f"SELECT count(*) FROM current_loans WHERE {where}", params).fetchone()[0]
         rows = db.execute(f"""SELECT platform_name, lender_name, loan_id, contract_no, quality_code,
-            days_past_due, outstanding_amount, source_file, source_row_no FROM loans WHERE {where}
+            days_past_due, outstanding_amount, source_file, source_row_no FROM current_loans WHERE {where}
             ORDER BY platform_name, submission_id, source_row_no LIMIT ? OFFSET ?""", [*params, limit, offset]).fetchall()
     return {"total": total, "items": [{"platform_name": r[0], "lender_name": r[1], "loan_id": r[2],
         "contract_no": r[3], "quality_code": r[4], "days_past_due": r[5],
@@ -1340,7 +1356,7 @@ def export_dashboard(payload: ExportRequest):
             append(evidence, headers)
             cursor = db.execute("""SELECT platform_name, lender_name, borrower_name, borrower_ref, loan_id, contract_no,
                 credit_grade, days_past_due, outstanding_amount, quality_code, source_file, source_row_no, reporting_period
-                FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
+                FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
                 ORDER BY platform_name, submission_id, source_row_no""", [payload.reporting_period, bool(names), names])
             evidence_rows, part = 0, 1
             while batch := cursor.fetchmany(5000):
@@ -1383,7 +1399,7 @@ def export_loans_csv(payload: ExportRequest):
                 raise HTTPException(400, "File sumber tidak boleh ditimpa oleh ekspor.")
             cursor = db.execute("""SELECT platform_name, lender_name, borrower_name, borrower_ref, loan_id, contract_no,
                 credit_grade, days_past_due, outstanding_amount, quality_code, source_file, source_row_no, reporting_period
-                FROM loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
+                FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
                 ORDER BY platform_name, submission_id, source_row_no""", [payload.reporting_period, bool(names), names])
             count = 0
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8-sig', newline='', dir=destination.parent, suffix='.csv', delete=False) as temp:
