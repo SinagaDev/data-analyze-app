@@ -347,6 +347,29 @@ class ExportRequest(BaseModel):
     platforms: list[str] = Field(default_factory=list, max_length=1000)
 
 
+class ValidationWarning(BaseModel):
+    row: int = Field(ge=1)
+    field: str = Field(max_length=100)
+    reason: str = Field(max_length=300)
+
+
+class ValidationItem(BaseModel):
+    file_name: str = Field(max_length=255)
+    platform_name: str = Field(default='', max_length=120)
+    reporting_period: str = Field(default='', max_length=7)
+    valid: bool
+    source_rows: int = Field(ge=0)
+    accepted_rows: int = Field(ge=0)
+    warning_count: int = Field(ge=0)
+    warnings: list[ValidationWarning] = Field(default_factory=list, max_length=50)
+    errors: list[str] = Field(default_factory=list, max_length=10)
+
+
+class ValidationReportRequest(BaseModel):
+    path: str = Field(min_length=1)
+    items: list[ValidationItem] = Field(min_length=1, max_length=2000)
+
+
 class LoanInput(BaseModel):
     submission_id: uuid.UUID
     lender_name: str | None = Field(default=None, max_length=300)
@@ -727,6 +750,57 @@ def imports_review(payload: ReviewRequest):
         reviewed.append(result)
     return {"accepted": sum(item["valid"] for item in reviewed), "items": reviewed,
             "message": "Validasi selesai. Periksa cakupan dan peringatan sebelum impor."}
+
+
+@app.post("/api/v1/exports/validation-report")
+def export_validation_report(payload: ValidationReportRequest):
+    destination = Path(payload.path).expanduser().resolve()
+    if destination.suffix.lower() != '.csv' or not destination.parent.is_dir() or destination.is_relative_to(DATA_DIR.resolve()):
+        raise HTTPException(400, "Pilih file laporan CSV di luar direktori data sesi aplikasi.")
+    temporary = None
+    try:
+        with DB_LOCK, database_connection() as db:
+            source_paths = {Path(row[0]).expanduser().resolve() for row in db.execute('SELECT source_path FROM source_files').fetchall()}
+            if destination in source_paths:
+                raise HTTPException(400, "File sumber tidak boleh ditimpa oleh laporan validasi.")
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8-sig', newline='', dir=destination.parent, suffix='.csv', delete=False) as temp:
+                temporary = Path(temp.name)
+                writer = csv.writer(temp)
+                writer.writerow(['File', 'Platform', 'Periode', 'Status', 'Baris sumber', 'Baris diterima', 'Jumlah peringatan', 'Baris peringatan', 'Field', 'Peringatan', 'Error'])
+
+                def safe(value):
+                    text = '' if value is None else str(value)
+                    return "'" + text if text.lstrip().startswith(('=', '+', '-', '@', '\t', '\r', '\n')) else text
+
+                for item in payload.items:
+                    rows = item.warnings or [None]
+                    if item.errors:
+                        rows = [*rows, *[(None, error) for error in item.errors]]
+                    for warning in rows:
+                        if isinstance(warning, tuple):
+                            row_no, error = warning
+                            field, reason = '', ''
+                        elif warning is None:
+                            row_no, field, reason, error = '', '', '', ''
+                        else:
+                            row_no, field, reason, error = warning.row, warning.field, warning.reason, ''
+                        writer.writerow([safe(value) for value in (
+                            item.file_name, item.platform_name, item.reporting_period,
+                            'Valid' if item.valid else 'Perlu diperbaiki', item.source_rows,
+                            item.accepted_rows, item.warning_count, row_no, field, reason, error,
+                        )])
+            os.replace(temporary, destination)
+            temporary = None
+            db.execute("INSERT INTO audit_events VALUES (?, 'validation_report_completed', ?, current_timestamp)",
+                       [str(uuid.uuid4()), json.dumps({'files': len(payload.items)})])
+        return {'status': 'complete', 'files': len(payload.items)}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(500, "Laporan validasi gagal disimpan. Periksa izin dan ruang penyimpanan tujuan.") from exc
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def map_columns(headers: list, overrides: dict[str, int]) -> dict[str, int]:

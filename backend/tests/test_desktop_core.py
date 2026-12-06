@@ -87,6 +87,25 @@ class DesktopCoreTests(unittest.TestCase):
         result = main.imports_commit(main.CommitRequest(files=files))
         self.assertEqual((result['committed'], result['failed']), (1, 1))
 
+    def test_validation_report_saves_warnings_and_protects_source_files(self):
+        source = self.create_csv('=source.csv', [['Lender', 'invalid', 'not a number', '9', 'DPD']])
+        main.imports_discover(main.DiscoverRequest(paths=[str(source)]))
+        destination = self.root.parent / 'validation-report.csv'
+        item = main.ValidationItem(file_name='=source.csv', platform_name='=Platform', reporting_period='2026-10',
+            valid=False, source_rows=1, accepted_rows=1, warning_count=1,
+            warnings=[{'row': 2, 'field': 'outstanding_amount', 'reason': 'Nilai tidak valid'}], errors=['Header tidak valid'])
+        result = main.export_validation_report(main.ValidationReportRequest(path=str(destination), items=[item]))
+        self.assertEqual(result, {'status': 'complete', 'files': 1})
+        with destination.open(encoding='utf-8-sig', newline='') as report:
+            rows = list(csv.reader(report))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[1][0], "'=source.csv")
+        self.assertEqual(rows[1][1], "'=Platform")
+        self.assertEqual(rows[1][7:10], ['2', 'outstanding_amount', 'Nilai tidak valid'])
+        self.assertEqual(rows[2][-1], 'Header tidak valid')
+        with self.assertRaises(HTTPException):
+            main.export_validation_report(main.ValidationReportRequest(path=str(source), items=[item]))
+
     def test_workbook_does_not_treat_hapus_buku_as_outstanding(self):
         path = self.root / 'test.xlsx'
         book = Workbook()

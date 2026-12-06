@@ -433,10 +433,36 @@
       const invalid = result.items.filter(item => !item.valid)
       serviceError = invalid.map(item => `${item.file_name}: ${item.errors.join(', ')}`).join(' · ')
       selected = new Set(result.items.filter(item => item.valid).map(item => item.path))
-      if (result.accepted > 0) reviewOpen = true
+      reviewOpen = result.items.length > 0
     } catch (error) {
       serviceError = error instanceof Error ? error.message : 'Validasi file gagal.'
     } finally { busy = false }
+  }
+
+  async function exportValidationReport() {
+    try {
+      const path = await selectExportDestination(dashboardMonth, 'validation')
+      if (!path) return
+      busy = true
+      serviceError = ''
+      const items = reviewRows.map(row => {
+        const candidate = candidates.find(item => item.path === row.path)
+        return {
+          file_name: row.file_name,
+          platform_name: candidate?.platform_name ?? '',
+          reporting_period: candidate?.reporting_period ?? '',
+          valid: row.valid,
+          source_rows: row.source_rows,
+          accepted_rows: row.accepted_rows,
+          warning_count: row.warning_count,
+          warnings: row.warnings,
+          errors: row.errors,
+        }
+      })
+      await api('/exports/validation-report', { method: 'POST', body: JSON.stringify({ path, items }) })
+      statusMessage = 'Laporan validasi tersimpan.'
+    } catch (error) { serviceError = error instanceof Error ? error.message : 'Laporan validasi gagal disimpan.' }
+    finally { busy = false }
   }
 
   async function commitImport() {
@@ -580,8 +606,8 @@
     <dialog open class="confirm-modal" aria-labelledby="confirm-title">
       <div class="eyebrow">KONFIRMASI IMPOR</div><h2 id="confirm-title">Simpan file terpilih?</h2>
       <p>{selected.size} file akan disimpan ke sesi lokal setelah lulus pemeriksaan. Periksa jumlah baris, platform dan periode berikut. File sumber tidak diubah.</p>
-      <ul class="review-list">{#each reviewRows.filter(row => selected.has(row.path)) as row (row.path)}<li><strong>{row.file_name}{row.sheet_name ? ` · ${row.sheet_name}` : ''}</strong><span>{candidates.find(item => item.path === row.path)?.platform_name || 'Platform belum diisi'} · {candidates.find(item => item.path === row.path)?.reporting_period || 'Periode belum diisi'} · {row.accepted_rows.toLocaleString('id-ID')} baris siap · header baris {row.header_row ?? '—'}</span>{#if candidates.find(item => item.path === row.path)?.replaces_submission_id}<small>Mengganti: {submissions.find(sub => sub.submission_id === candidates.find(item => item.path === row.path)?.replaces_submission_id)?.file_name ?? 'submission tidak ditemukan'}</small>{:else}<small>Bagian baru</small>{/if}<details><summary>Periksa pemetaan · {row.unmapped_columns?.length ?? 0} kolom belum dipetakan</summary><small>{row.mapping?.map(item => `${item.field} ← ${item.column || `kolom ${item.index}`}`).join('; ')}</small>{#if row.unmapped_columns?.length}<small>Belum dipetakan: {row.unmapped_columns.join(', ')}</small>{/if}</details>{#if row.warnings.length}<small>{row.warning_count} peringatan{row.warning_count > row.warnings.length ? ` (menampilkan ${row.warnings.length} pertama)` : ''} · {row.warnings.map(warning => `baris ${warning.row}: ${warning.reason}`).join('; ')}</small>{/if}</li>{/each}</ul>
-      <div class="confirm-actions"><button class="secondary" onclick={() => reviewOpen = false} disabled={busy}>Kembali</button><button class="primary" onclick={commitImport} disabled={busy}>{busy ? 'Menyimpan…' : 'Konfirmasi & impor'}</button></div>
+      <ul class="review-list">{#each reviewRows as row (row.path)}<li><strong>{row.file_name}{row.sheet_name ? ` · ${row.sheet_name}` : ''}</strong><span>{candidates.find(item => item.path === row.path)?.platform_name || 'Platform belum diisi'} · {candidates.find(item => item.path === row.path)?.reporting_period || 'Periode belum diisi'} · {row.valid ? `${row.accepted_rows.toLocaleString('id-ID')} baris siap${selected.has(row.path) ? ' · dipilih' : ' · tidak dipilih'}` : 'File tidak valid'} · header baris {row.header_row ?? '—'}</span>{#if candidates.find(item => item.path === row.path)?.replaces_submission_id}<small>Mengganti: {submissions.find(sub => sub.submission_id === candidates.find(item => item.path === row.path)?.replaces_submission_id)?.file_name ?? 'submission tidak ditemukan'}</small>{:else}<small>Bagian baru</small>{/if}{#if row.errors.length}<small>Error: {row.errors.join('; ')}</small>{/if}{#if row.valid}<details><summary>Periksa pemetaan · {row.unmapped_columns?.length ?? 0} kolom belum dipetakan</summary><small>{row.mapping?.map(item => `${item.field} ← ${item.column || `kolom ${item.index}`}`).join('; ')}</small>{#if row.unmapped_columns?.length}<small>Belum dipetakan: {row.unmapped_columns.join(', ')}</small>{/if}</details>{/if}{#if row.warnings.length}<small>{row.warning_count} peringatan{row.warning_count > row.warnings.length ? ` (menampilkan ${row.warnings.length} pertama)` : ''} · {row.warnings.map(warning => `baris ${warning.row}: ${warning.reason}`).join('; ')}</small>{/if}</li>{/each}</ul>
+      <div class="confirm-actions"><button class="secondary" onclick={() => reviewOpen = false} disabled={busy}>Kembali</button><button class="secondary" onclick={exportValidationReport} disabled={busy}>Simpan laporan validasi</button><button class="primary" onclick={commitImport} disabled={busy || selected.size === 0}>{busy ? 'Menyimpan…' : `Konfirmasi & impor (${selected.size})`}</button></div>
     </dialog>
   </div>
 {/if}
