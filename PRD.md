@@ -18,9 +18,9 @@ Build an installed, local-first desktop version of the existing Nominatif Analys
 
 Users select CSV/XLSX files, a local folder, or an accessible SharePoint file/folder link; the app recursively discovers supported files, checks them, imports valid selections with clear review and progress, and automatically runs the applicable requested analyses after successful commits. RADAR is a functional reference for scenario organization, evidence, and review workflows; its brand, implementation, or unverified rules must not be copied or presented as authoritative.
 
-**Parity means observable equivalence**, not a requirement to retain PostgreSQL, HTTP implementation details, browser-only navigation, or server deployment. It includes existing analytical and editing workflows beyond the four image scenarios. Per the user’s decision, application login and online Monitoring are excluded. Users can manually import local files, a local folder, or a SharePoint link; the link requires network access. Offline local analysis must not depend on network availability.
+**Parity means observable equivalence**, not a requirement to retain PostgreSQL, HTTP implementation details, browser-only navigation, or server deployment. Preserve the file, submission, loan editing, settings, and export workflows that support the four requested analytical scenarios. Per the user's 6 December instruction, do not expose or calculate unrelated analyses. Application login and online Monitoring are excluded. Users can manually import local files, a local folder, or a SharePoint link; the link requires network access. Offline local analysis must not depend on network availability.
 
-**Primary user:** examiner/supervisor examining monthly LPBBTI/Pindar nominative submissions. **Operating model:** one OS user, one local workspace, one active app instance per workspace; no shared multi-user database in this release. **Not requested:** mobile/Linux, automatic regulatory decisions, publishing findings externally, and the separate future multi-month slope scenarios. Existing month-comparison functionality remains in parity scope.
+**Primary user:** examiner/supervisor examining monthly LPBBTI/Pindar nominative submissions. **Operating model:** one OS user, one local workspace, one active app instance per workspace; no shared multi-user database in this release. **Not requested:** mobile/Linux, automatic regulatory decisions, publishing findings externally, and the separate future multi-month slope scenarios. Per the user's 6 December instruction, desktop analysis is limited to the four supplied scenarios; credit-grade mismatch and month-to-month comparison are excluded from runnable desktop analysis.
 
 ## D2. Sources, terms, and evidence
 
@@ -161,12 +161,12 @@ A release-blocking parity inventory must be produced before implementation: enum
 | Surface | Desktop requirement | Verification |
 |---|---|---|
 | Dashboard | Existing metrics, selectors, period and platform controls, requested four scenarios, drilldowns, latest-run state and full exports | Same input and scope yield equal values/evidence, subject to documented approved differences |
-| NIK & kualitas berbeda | Cross/within-platform comparisons, filters, pagination, masked identities, details, exports | Preserve raw credit-grade comparison and KOL comparison as distinct concepts |
+| Borrower exposure and KOL differences | Scenario 3/4 filters, pagination, masked identity, loan evidence, export flags | Only KOL differences are in the four-scenario desktop analysis; credit-grade mismatch comparison is excluded by the user's 6 December instruction |
 | Data pinjaman | Search, filters, columns, pagination, details and existing create/edit/delete behavior | Verify authorization, audit, downstream invalidation and results after mutation |
 | SharePoint link import | User pastes an accessible public SharePoint file or folder link; no sign-in, Monitoring page, scheduled sync or background polling | Discover CSV/XLSX in linked folder and subfolders, review and import explicitly; test private links and offline errors |
 | Pengaturan | Existing settings, reference/configuration controls and available operator functions | Preserve values, validation and safe storage |
 | Import/submissions | Existing preview, validation, status, history, delete/reupload and source provenance plus folder batching | Compare counts, errors and history; preserve multi-part reports |
-| Resume, comparisons, scenarios/findings | Preserve reachable current functions, filters, rules, run history and evidence | Golden-result parity; no unapproved RADAR rule enabled |
+| Other analytical functions | Exclude credit-grade mismatch and month-to-month loan comparisons from desktop analysis | Do not calculate or expose analyses outside the four supplied scenarios |
 | Export | Preserve existing supported formats and filtered/full semantics; dashboard XLSX includes all rows even if UI paginated/grouped | Reconcile workbook counts, values and scope |
 | Authentication/access | No application login; access follows the current OS user account and local file permissions | Verify no login screen or login dependency; retain masking and local API protection |
 

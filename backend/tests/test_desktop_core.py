@@ -530,24 +530,30 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertEqual(others['borrower_count'], 1)
         self.assertEqual(others['loan_count'], 50)
 
-    def test_credit_grade_comparison_is_separate_from_kol(self):
+    def test_lender_kol_detail_is_scoped_masked_and_paginated(self):
         from uuid import uuid4
-        rows = []
-        def add(key, platform, grade, kol):
-            rows.append((str(uuid4()), 1, platform, None, None, 'Lender', key, '••••0001', key,
-                         None, None, grade, 0, 100, kol, 'fixture.csv', date(2026, 10, 1)))
-        add('across', 'A', 'A', 1); add('across', 'B', 'B', 1)
-        add('within', 'A', 'A', 1); add('within', 'A', 'B', 1)
-        add('same', 'A', 'A', 1); add('same', 'B', 'a', 3)
+        rows = [
+            (str(uuid4()), 1, 'A', 'lender-1', None, 'Lender A', 'borrower-1', '••••0001', 'Borrower One',
+             'loan-1', None, None, 0, 100, 1, 'part.csv', date(2026, 10, 1)),
+            (str(uuid4()), 2, 'A', 'lender-1', None, 'Lender A', 'borrower-2', '••••0002', 'Borrower Two',
+             'loan-2', None, None, 0, 200, None, 'part.csv', date(2026, 10, 1)),
+        ]
         self.insert_loans(rows)
-        result = main.credit_grade_comparisons(date(2026, 10, 1))
-        by_name = {item['borrower_name']: item for item in result['items']}
-        self.assertEqual(set(by_name), {'across', 'within'})
-        self.assertTrue(by_name['across']['across_difference'])
-        self.assertTrue(by_name['within']['within_difference'])
-        self.assertFalse(by_name['within']['across_difference'])
-        scoped = main.credit_grade_comparisons(date(2026, 10, 1), '["A"]')
-        self.assertEqual([item['borrower_name'] for item in scoped['items']], ['within'])
+        distribution = main.lender_kol_distribution(date(2026, 10, 1))
+        lender = distribution['items'][0]
+        self.assertEqual(lender['outstanding_amount'], 300)
+        self.assertEqual(lender['lender_share_percent'], 100)
+        kol = {item['code']: item for item in lender['quality_codes']}
+        self.assertAlmostEqual(kol['1']['outstanding_share_percent'], 100 / 3)
+        self.assertEqual(kol[None]['borrower_count'], 1)
+
+        page = main.lender_kol_loans(date(2026, 10, 1), 'A', lender['lender_ref'], offset=1, limit=1)
+        self.assertEqual(page['total'], 2)
+        self.assertEqual(len(page['items']), 1)
+        self.assertEqual(page['items'][0]['source_row_no'], 2)
+        self.assertEqual(page['items'][0]['borrower_ref'], '••••0002')
+        with self.assertRaises(HTTPException):
+            main.lender_kol_loans(date(2026, 10, 1), 'B', lender['lender_ref'])
 
     def test_csv_export_scopes_rows_and_protects_source(self):
         from uuid import uuid4

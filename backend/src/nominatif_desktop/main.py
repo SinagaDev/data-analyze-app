@@ -1516,6 +1516,52 @@ def _lender_kol_distribution(reporting_period: date, platforms_json: str):
                          "missing_outstanding_rows": coverage[2]}}
 
 
+@app.get("/api/v1/dashboard/lender-kol-loans")
+def lender_kol_loans(reporting_period: date, platform_name: str, lender_ref: str, offset: int = 0, limit: int = 50):
+    offset, limit = max(offset, 0), min(max(limit, 1), 200)
+    distribution = _lender_kol_distribution(reporting_period, json.dumps([platform_name]))
+    target = next((item for item in distribution["display_items"]
+                   if hmac.compare_digest(item["lender_ref"], lender_ref)), None)
+    if target is None:
+        raise HTTPException(404, "Lender tidak ditemukan pada platform dan periode ini.")
+    with DB_LOCK, database_connection() as db:
+        candidates = db.execute("""WITH keyed AS (SELECT CASE
+            WHEN nullif(trim(lender_id),'') IS NOT NULL THEN 'id:' || trim(lender_id)
+            WHEN nullif(trim(lender_identity_no),'') IS NOT NULL THEN 'identity:' || trim(lender_identity_no)
+            WHEN nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NOT NULL
+                THEN 'name:' || regexp_replace(lower(trim(lender_name)),'[^[:alnum:]]','','g')
+            ELSE 'unassigned' END AS lender_key, outstanding_amount FROM current_loans
+            WHERE reporting_period=? AND platform_name=?)
+            SELECT lender_key, sum(outstanding_amount) FILTER (WHERE outstanding_amount>=0) FROM keyed GROUP BY lender_key""",
+            [reporting_period, platform_name]).fetchall()
+        total = db.execute("SELECT sum(outstanding_amount) FILTER (WHERE outstanding_amount>=0) FROM current_loans WHERE reporting_period=? AND platform_name=?",
+                           [reporting_period, platform_name]).fetchone()[0] or 0
+        referenced = {key for key, _ in candidates if hmac.compare_digest(
+            hmac.new(MATCH_KEY, f"{platform_name}\0{key}".encode("utf-8"), hashlib.sha256).hexdigest()[:16], lender_ref)}
+        if target["lender_key_type"] == "grouped":
+            keys = [key for key, amount in candidates if total and (float(amount or 0) / float(total) * 100) <= 1]
+        else:
+            keys = list(referenced)
+        if not keys:
+            raise HTTPException(404, "Lender tidak ditemukan pada platform dan periode ini.")
+        where = """reporting_period=? AND platform_name=? AND
+            (CASE WHEN nullif(trim(lender_id),'') IS NOT NULL THEN 'id:' || trim(lender_id)
+             WHEN nullif(trim(lender_identity_no),'') IS NOT NULL THEN 'identity:' || trim(lender_identity_no)
+             WHEN nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NOT NULL
+                THEN 'name:' || regexp_replace(lower(trim(lender_name)),'[^[:alnum:]]','','g')
+             ELSE 'unassigned' END) IN (SELECT UNNEST(?::VARCHAR[]))"""
+        params = [reporting_period, platform_name, keys]
+        total = db.execute(f"SELECT count(*) FROM current_loans WHERE {where}", params).fetchone()[0]
+        rows = db.execute(f"""SELECT borrower_name, borrower_ref, loan_id, contract_no, quality_code,
+            outstanding_amount, source_file, source_row_no FROM current_loans WHERE {where}
+            ORDER BY borrower_name, source_file, source_row_no LIMIT ? OFFSET ?""",
+            [*params, limit, offset]).fetchall()
+    return {"items": [{"borrower_name": row[0], "borrower_ref": row[1], "loan_id": row[2], "contract_no": row[3],
+             "quality_code": row[4], "outstanding_amount": str(row[5]) if row[5] is not None else None,
+             "source_file": row[6], "source_row_no": row[7]} for row in rows],
+            "total": total, "offset": offset, "limit": limit}
+
+
 @app.get("/api/v1/dashboard/borrower-loans")
 def borrower_loans(reporting_period: date, borrower_key: str, platforms_json: str = "", offset: int = 0, limit: int = 50):
     if not re.fullmatch(r"[a-f0-9]{64}", borrower_key):
@@ -1532,38 +1578,6 @@ def borrower_loans(reporting_period: date, borrower_key: str, platforms_json: st
     return {"total": total, "items": [{"platform_name": r[0], "lender_name": r[1], "loan_id": r[2],
         "contract_no": r[3], "quality_code": r[4], "days_past_due": r[5],
         "outstanding_amount": str(r[6]) if r[6] is not None else None, "source_file": r[7], "source_row_no": r[8]} for r in rows]}
-
-
-@app.get("/api/v1/comparisons/credit-grade")
-def credit_grade_comparisons(reporting_period: date, platforms_json: str = "", search: str = "", offset: int = 0, limit: int = 50):
-    names = selected_platforms(platforms_json)
-    offset, limit = max(offset, 0), min(max(limit, 1), 200)
-    query = f"%{search.strip().casefold()[:100]}%"
-    sql = """WITH platform_grades AS (
-        SELECT borrower_match_key, platform_name, min(borrower_name) AS borrower_name, min(borrower_ref) AS borrower_ref,
-            list_sort(list_distinct(list(lower(trim(credit_grade))) FILTER (WHERE nullif(trim(credit_grade),'') IS NOT NULL))) AS grades
-        FROM current_loans WHERE reporting_period=? AND borrower_match_key IS NOT NULL
-            AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
-        GROUP BY borrower_match_key, platform_name
-    ), grouped AS (
-        SELECT borrower_match_key, min(borrower_name) AS borrower_name, min(borrower_ref) AS borrower_ref,
-            bool_or(len(grades)>1) AS within_difference,
-            count(*) FILTER (WHERE grades IS NOT NULL AND len(grades)>0) AS platform_count,
-            count(DISTINCT to_json(grades)) FILTER (WHERE grades IS NOT NULL AND len(grades)>0) AS set_count,
-            list(struct_pack(platform_name := platform_name, grades := grades)) AS platforms
-        FROM platform_grades GROUP BY borrower_match_key
-    ) SELECT * FROM grouped WHERE (within_difference OR (platform_count>1 AND set_count>1))
-      AND (lower(coalesce(borrower_name,'')) LIKE ? OR lower(coalesce(borrower_ref,'')) LIKE ?)
-    """
-    params = [reporting_period, bool(names), names, query, query]
-    with DB_LOCK, database_connection() as db:
-        total = db.execute(f"SELECT count(*) FROM ({sql}) q", params).fetchone()[0]
-        rows = db.execute(sql + " ORDER BY borrower_name, borrower_match_key LIMIT ? OFFSET ?", [*params, limit, offset]).fetchall()
-        missing = db.execute("""SELECT count(*) FROM current_loans WHERE reporting_period=? AND borrower_match_key IS NULL
-                               AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))""", [reporting_period, bool(names), names]).fetchone()[0]
-    return {"total": total, "missing_identity_rows": missing, "items": [{"borrower_key": row[0], "borrower_name": row[1],
-        "borrower_ref": row[2], "within_difference": bool(row[3]), "across_difference": row[4] > 1 and row[5] > 1,
-        "platforms": row[6]} for row in rows]}
 
 
 @app.post("/api/v1/exports/dashboard")
