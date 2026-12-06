@@ -79,6 +79,16 @@ class DesktopCoreTests(unittest.TestCase):
         with main.database_connection() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM loans').fetchone()[0], 1)
 
+    def test_identical_files_in_same_discovery_batch_flag_later_candidate(self):
+        first = self.create_csv('001_OKT26_part1.csv', [['Lender', '1234560101900001', '100', '1', '0']])
+        second = self.root / '001_OKT26_part2.csv'
+        second.write_bytes(first.read_bytes())
+
+        result = main.imports_discover(main.DiscoverRequest(paths=[str(first), str(second)]))
+
+        self.assertEqual([item['status'] for item in result['items']], ['ready', 'duplicate'])
+        self.assertIn('kandidat lain dalam batch', result['items'][1]['message'])
+
     def test_invalid_file_does_not_prevent_valid_file(self):
         valid = self.create_csv('valid.csv', [['Lender', '1234560101900001', '100', '1', '0']])
         bad = self.root / 'bad.csv'

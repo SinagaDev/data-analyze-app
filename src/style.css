@@ -7,3 +7,27 @@
 .loan-form{display:grid;grid-template-columns:1fr 1fr;gap:10px;max-height:55vh;overflow:auto;margin:0 0 18px}.loan-form label{display:flex;flex-direction:column;gap:4px;font-size:11px;color:#65736e}.loan-form input,.loan-form select{width:100%;padding:7px;border:1px solid #dce3df;border-radius:5px;font:inherit;color:#33433d;background:white}
 
 .evidence-modal{width:min(1000px,100%);max-height:90vh;overflow:auto}
+@media (max-width: 980px) {
+  body { min-width: 0; }
+  .rail { width: 190px; padding: 18px 12px; }
+  main { margin-left: 190px; padding: 24px 22px; }
+  .dashboard-scope, .intro { align-items: flex-start; flex-direction: column; }
+  .actions { flex-wrap: wrap; }
+  .metric-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); }
+}
+
+@media (max-width: 720px) {
+  .rail { position: static; width: auto; min-height: 0; padding: 10px; flex-direction: row; align-items: center; overflow-x: auto; }
+  .brand-mark { flex: 0 0 36px; width: 36px; height: 36px; margin: 0 4px 0 0; }
+  .rail-label, .rail-bottom { display: none; }
+  .nav { flex: 0 0 auto; padding: 10px; gap: 7px; white-space: nowrap; }
+  main { margin: 0; padding: 18px 12px; }
+  header { align-items: flex-start; flex-direction: column; gap: 10px; }
+  h1 { font-size: 23px; }
+  .intro { margin-top: 16px; padding: 18px; }
+  .section-heading, .card-head { flex-direction: column; }
+  .borrower-filters { flex-wrap: wrap; padding-inline: 12px; }
+  .borrower-filters input { min-width: min(100%, 200px); }
+  .metric-pair { grid-template-columns: 1fr; }
+  .confirm-actions { flex-wrap: wrap; }
+}

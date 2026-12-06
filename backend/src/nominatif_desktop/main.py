@@ -659,14 +659,18 @@ def imports_discover(payload: DiscoverRequest):
                 item.update(status='error', message='Workbook hanya berisi sheet Hapus Buku.')
         except Exception:
             item.update(status='error', message='Workbook tidak dapat dibaca atau rusak.')
+    seen_batch_hashes: set[str] = set()
     with DB_LOCK, database_connection() as db:
         for item in items:
             if item["status"] not in {"ready", "duplicate"}:
                 continue
             duplicate = db.execute("SELECT 1 FROM submissions WHERE sha256 = ? LIMIT 1", [item["sha256"]]).fetchone()
-            if duplicate:
+            same_batch = bool(item["sha256"] and item["sha256"] in seen_batch_hashes)
+            if item["sha256"]:
+                seen_batch_hashes.add(item["sha256"])
+            if duplicate or same_batch:
                 item["status"] = "duplicate"
-                item["message"] = "Isi file sama dengan submission sesi ini"
+                item["message"] = "Isi file sama dengan submission sesi ini" if duplicate else "Isi file sama dengan kandidat lain dalam batch"
             else:
                 item["message"] = "Siap diperiksa" if item["period_hint"] and item["platform_hint"] else "Perlu memilih platform dan periode"
             db.execute("""INSERT INTO source_files VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, current_timestamp)
