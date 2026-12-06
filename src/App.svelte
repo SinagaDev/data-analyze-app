@@ -32,7 +32,14 @@
   let selectedPlatforms: string[] = []
   let availablePlatforms: string[] = []
   let dashboardRequest = 0
-  let latestRun: { status: string; completed_at: string | null } | null = null
+  let latestRun: { run_id: string; status: string; completed_at: string | null } | null = null
+  let analysisDetail: { status: string; reporting_period: string; inputs: { submission_id: string; platform_name: string; sha256: string; file_name: string; mutation_seq: number }[] } | null = null
+
+  async function showAnalysisDetail() {
+    if (!latestRun) return
+    try { analysisDetail = await api<typeof analysisDetail>(`/analysis-runs/${latestRun.run_id}`) }
+    catch (error) { serviceError = error instanceof Error ? error.message : 'Rincian analisis tidak dapat dimuat.' }
+  }
   let comparisonMonth = dashboardMonth
   let comparison: { current: Summary; previous: Summary } | null = null
   type Evidence = { platform_name: string; lender_name: string | null; loan_id: string | null; contract_no: string | null; quality_code: number | null; days_past_due: number | null; outstanding_amount: string | null; source_file: string; source_row_no: number }
@@ -148,7 +155,7 @@
         scopeSelection.length ? api<Summary>(`/dashboard/summary?${period}${scope}`) : Promise.resolve(all),
         api<{ display_items: Lender[] }>(`/dashboard/lender-kol-distribution?${period}${scope}`),
         loadBorrowers(month, scopeSelection, offset, search, criterion),
-        api<{ items: { status: string; completed_at: string | null }[] }>(`/analysis-runs?${period}${scope}`),
+        api<{ items: { run_id: string; status: string; completed_at: string | null }[] }>(`/analysis-runs?${period}${scope}`),
       ])
       if (request !== dashboardRequest) return
       availablePlatforms = all.platforms.map(item => item.platform_name)
@@ -437,7 +444,7 @@
 
     <section class="dashboard-scope"><label for="sharepoint-url">URL folder SharePoint / OneDrive publik (Anyone)</label><div class="actions"><input id="sharepoint-url" type="url" bind:value={sharepointUrl} placeholder="https://…sharepoint.com/…" /><button class="primary" onclick={discoverSharePoint} disabled={busy || !sharepointUrl.trim()}>Ambil file</button></div></section>
 
-    <section class="dashboard-scope"><div><span class="eyebrow">PERIODE LAPORAN</span><label class="month-label"><input type="month" bind:value={dashboardMonth} onchange={changeDashboardMonth} /> <span>· tiap bulan dihitung terpisah</span></label><small>{latestRun?.completed_at ? `Analisis terakhir untuk cakupan terpilih: ${new Date(latestRun.completed_at).toLocaleString('id-ID')}` : 'Belum ada analisis untuk cakupan terpilih'}</small></div><div class="actions"><button class="secondary" onclick={startAnalysis} disabled={busy || !serviceReady}>Jalankan analisis</button><button class="secondary" onclick={() => exportDashboard('xlsx')} disabled={busy || !serviceReady}>Ekspor XLSX</button><button class="secondary" onclick={() => exportDashboard('csv')} disabled={busy || !serviceReady}>Ekspor pinjaman CSV</button></div></section>
+    <section class="dashboard-scope"><div><span class="eyebrow">PERIODE LAPORAN</span><label class="month-label"><input type="month" bind:value={dashboardMonth} onchange={changeDashboardMonth} /> <span>· tiap bulan dihitung terpisah</span></label><small>{latestRun?.status === 'stale' ? 'Hasil lama kedaluwarsa; jalankan analisis kembali.' : latestRun?.completed_at ? `Analisis terakhir untuk cakupan terpilih: ${new Date(latestRun.completed_at).toLocaleString('id-ID')}` : 'Belum ada analisis untuk cakupan terpilih'}</small>{#if latestRun}<button class="secondary" onclick={showAnalysisDetail}>Lihat input</button>{/if}</div><div class="actions"><button class="secondary" onclick={startAnalysis} disabled={busy || !serviceReady}>Jalankan analisis</button><button class="secondary" onclick={() => exportDashboard('xlsx')} disabled={busy || !serviceReady}>Ekspor XLSX</button><button class="secondary" onclick={() => exportDashboard('csv')} disabled={busy || !serviceReady}>Ekspor pinjaman CSV</button></div></section>
     <section class="analysis-section"><div class="section-heading"><div><h2>Platform dalam tampilan dan ekspor</h2><p>Tanpa pilihan, semua platform ditampilkan. Pilih satu atau beberapa platform untuk membatasi hasil.</p></div><button class="secondary" onclick={() => { selectedPlatforms = []; comparison = null; borrowerOffset = 0; refreshDashboard() }}>Pilih semua</button></div><div class="borrower-filters"><select multiple bind:value={selectedPlatforms} onchange={() => { comparison = null; borrowerOffset = 0; refreshDashboard() }} aria-label="Pilih platform">{#each availablePlatforms as platform}<option value={platform}>{platform}</option>{/each}</select></div></section>
     {#if dashboard?.platforms.length}
       <section class="metric-grid">{#each dashboard.platforms as platform (platform.platform_name)}
@@ -539,5 +546,13 @@
     <h2 id="source-title">Nilai sumber pinjaman</h2><p>{sourceDetail.loan.source_file}{sourceDetail.sheet_name ? ` · sheet ${sourceDetail.sheet_name}` : ''} · baris {sourceDetail.loan.source_row_no}. Nilai berikut berasal dari file saat impor; perubahan manual tidak mengubah file sumber.</p>
     {#if sourceDetail.source_available}<div class="table-wrap"><table><thead><tr><th>Kolom sumber</th><th>Nilai</th></tr></thead><tbody>{#each sourceDetail.items as item}<tr><td>{item[0]}</td><td>{item[1] ?? '—'}</td></tr>{/each}</tbody></table></div>{:else}<p>Pinjaman dibuat manual; tidak ada baris sumber.</p>{/if}
     <div class="confirm-actions"><button class="secondary" onclick={() => sourceDetail = null}>Tutup</button></div>
+  </dialog></div>
+{/if}
+
+{#if analysisDetail}
+  <div class="modal-backdrop" role="presentation"><dialog open class="confirm-modal evidence-modal" aria-labelledby="analysis-detail-title">
+    <h2 id="analysis-detail-title">Input analisis</h2><p>Periode {analysisDetail.reporting_period.slice(0,7)} · {analysisDetail.status === 'stale' ? 'Hasil kedaluwarsa karena data berubah' : analysisDetail.status}</p>
+    <div class="table-wrap"><table><thead><tr><th>Platform</th><th>File</th><th>Perubahan manual</th><th>SHA-256 file asal</th></tr></thead><tbody>{#each analysisDetail.inputs as input (input.submission_id)}<tr><td>{input.platform_name}</td><td>{input.file_name}</td><td>{input.mutation_seq}</td><td>{input.sha256}</td></tr>{/each}</tbody></table></div>
+    <div class="confirm-actions"><button class="secondary" onclick={() => analysisDetail = null}>Tutup</button></div>
   </dialog></div>
 {/if}

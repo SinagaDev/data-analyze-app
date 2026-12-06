@@ -374,6 +374,22 @@ class DesktopCoreTests(unittest.TestCase):
             summary = json.loads(db.execute('SELECT summary_json FROM analysis_runs WHERE run_id=?', [result['run_id']]).fetchone()[0])
         self.assertEqual([p['platform_name'] for p in summary], ['A'])
 
+    def test_analysis_keeps_old_input_evidence_and_marks_it_stale_after_edit(self):
+        from uuid import UUID
+        path = self.create_csv('history.csv', [['Lender', '1234560101900001', '100', '1', '0']])
+        sid = self.commit(path)['items'][0]['submission_id']
+        old_run = main.analysis_history(date(2026, 10, 1))['items'][0]['run_id']
+        before = main.analysis_detail(UUID(old_run))
+        self.assertEqual(before['inputs'][0]['mutation_seq'], 0)
+        main.update_loan(UUID(sid), 2, main.LoanInput(submission_id=sid, loan_id='edited', outstanding_amount='150'))
+        history = main.analysis_history(date(2026, 10, 1))['items']
+        self.assertEqual(next(item for item in history if item['run_id'] == old_run)['status'], 'stale')
+        current = next(item for item in history if item['status'] == 'completed')
+        after = main.analysis_detail(UUID(current['run_id']))
+        self.assertEqual(after['inputs'][0]['mutation_seq'], 1)
+        self.assertNotEqual(before['input_fingerprint'], after['input_fingerprint'])
+        self.assertEqual(main.analysis_detail(UUID(old_run))['inputs'][0]['file_name'], 'history.csv')
+
     def test_platform_scope_applies_to_all_analyses_and_export(self):
         from uuid import uuid4
         from json import dumps

@@ -102,7 +102,7 @@ def initialize_session() -> None:
                 submission_id UUID PRIMARY KEY, file_id UUID NOT NULL, reporting_period DATE NOT NULL,
                 platform_name VARCHAR NOT NULL, sha256 VARCHAR NOT NULL, source_rows UBIGINT NOT NULL,
                 accepted_rows UBIGINT NOT NULL, status VARCHAR NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, replaces_submission_id UUID
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, replaces_submission_id UUID, mutation_seq UBIGINT NOT NULL DEFAULT 0
             );
             CREATE TABLE loans (
                 submission_id UUID NOT NULL, source_row_no UBIGINT NOT NULL, platform_name VARCHAR NOT NULL,
@@ -122,6 +122,10 @@ def initialize_session() -> None:
                 run_id UUID PRIMARY KEY, reporting_period DATE NOT NULL, status VARCHAR NOT NULL,
                 input_fingerprint VARCHAR NOT NULL, platforms_json VARCHAR NOT NULL DEFAULT '[]', summary_json JSON, started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 completed_at TIMESTAMP
+            );
+            CREATE TABLE analysis_run_inputs (
+                run_id UUID NOT NULL, submission_id UUID NOT NULL, platform_name VARCHAR NOT NULL,
+                sha256 VARCHAR NOT NULL, file_name VARCHAR NOT NULL, mutation_seq UBIGINT NOT NULL, PRIMARY KEY (run_id, submission_id)
             );
             CREATE TABLE audit_events (
                 event_id UUID PRIMARY KEY, event_type VARCHAR NOT NULL, safe_details VARCHAR NOT NULL,
@@ -441,7 +445,7 @@ def delete_submission(submission_id: uuid.UUID):
             db.execute("DELETE FROM loans WHERE submission_id=?", [str(submission_id)])
             db.execute("DELETE FROM loan_source_values WHERE submission_id=?", [str(submission_id)])
             db.execute("DELETE FROM submissions WHERE submission_id=?", [str(submission_id)])
-            db.execute("DELETE FROM analysis_runs WHERE reporting_period=?", [period])
+            db.execute("UPDATE analysis_runs SET status='stale' WHERE reporting_period=? AND status='completed'", [period])
             db.execute("INSERT INTO audit_events VALUES (?, 'submission_deleted', ?, current_timestamp)",
                        [str(uuid.uuid4()), json.dumps({"submission_id": str(submission_id), "period": period.isoformat()})])
             remaining = db.execute("SELECT count(*) FROM submissions WHERE status='committed' AND reporting_period=?", [period]).fetchone()[0]
@@ -488,8 +492,8 @@ def create_loan(payload: LoanInput):
                 [sid, row_no, submission[0], payload.lender_name, key, ref, payload.borrower_name, payload.loan_id,
                  payload.contract_no, payload.credit_grade, payload.days_past_due, payload.outstanding_amount,
                  payload.quality_code, "Entri manual", submission[1]])
-            db.execute("UPDATE submissions SET source_rows=source_rows+1, accepted_rows=accepted_rows+1 WHERE submission_id=?", [sid])
-            db.execute("DELETE FROM analysis_runs WHERE reporting_period=?", [submission[1]])
+            db.execute("UPDATE submissions SET source_rows=source_rows+1, accepted_rows=accepted_rows+1, mutation_seq=mutation_seq+1 WHERE submission_id=?", [sid])
+            db.execute("UPDATE analysis_runs SET status='stale' WHERE reporting_period=? AND status='completed'", [submission[1]])
             db.execute("INSERT INTO audit_events VALUES (?, 'loan_created', ?, current_timestamp)",
                        [str(uuid.uuid4()), json.dumps({"submission_id": sid, "row": row_no})])
             db.execute("COMMIT")
@@ -518,7 +522,8 @@ def update_loan(submission_id: uuid.UUID, row_no: int, payload: LoanInput):
             if payload.borrower_identity_no:
                 key, ref = borrower_identity_hash(payload.borrower_identity_no, None)
                 db.execute("UPDATE loans SET borrower_match_key=?, borrower_ref=? WHERE submission_id=? AND source_row_no=?", [key, ref, sid, row_no])
-            db.execute("DELETE FROM analysis_runs WHERE reporting_period=?", [existing[0]])
+            db.execute("UPDATE submissions SET mutation_seq=mutation_seq+1 WHERE submission_id=?", [sid])
+            db.execute("UPDATE analysis_runs SET status='stale' WHERE reporting_period=? AND status='completed'", [existing[0]])
             db.execute("INSERT INTO audit_events VALUES (?, 'loan_updated', ?, current_timestamp)",
                        [str(uuid.uuid4()), json.dumps({"submission_id": sid, "row": row_no})])
             db.execute("COMMIT")
@@ -540,8 +545,8 @@ def delete_loan(submission_id: uuid.UUID, row_no: int):
         try:
             db.execute("DELETE FROM loans WHERE submission_id=? AND source_row_no=?", [sid, row_no])
             db.execute("DELETE FROM loan_source_values WHERE submission_id=? AND source_row_no=?", [sid, row_no])
-            db.execute("UPDATE submissions SET accepted_rows=greatest(accepted_rows-1, 0) WHERE submission_id=?", [sid])
-            db.execute("DELETE FROM analysis_runs WHERE reporting_period=?", [existing[0]])
+            db.execute("UPDATE submissions SET accepted_rows=greatest(accepted_rows-1, 0), mutation_seq=mutation_seq+1 WHERE submission_id=?", [sid])
+            db.execute("UPDATE analysis_runs SET status='stale' WHERE reporting_period=? AND status='completed'", [existing[0]])
             db.execute("INSERT INTO audit_events VALUES (?, 'loan_deleted', ?, current_timestamp)",
                        [str(uuid.uuid4()), json.dumps({"submission_id": sid, "row": row_no})])
             db.execute("COMMIT")
@@ -938,7 +943,7 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                         [file_id, str(source), source.name, source.name, stat_after.st_size, digest, meta.reporting_period, meta.platform_name.strip()])
                     if meta.replaces_submission_id:
                         db.execute("UPDATE submissions SET status='superseded' WHERE submission_id=?", [str(meta.replaces_submission_id)])
-                        db.execute("DELETE FROM analysis_runs WHERE reporting_period=?", [meta.reporting_period])
+                    db.execute("UPDATE analysis_runs SET status='stale' WHERE reporting_period=? AND status='completed'", [meta.reporting_period])
                     db.execute("""INSERT INTO submissions(submission_id, file_id, reporting_period, platform_name, sha256,
                         source_rows, accepted_rows, status, created_at, replaces_submission_id)
                         VALUES (?, ?, ?, ?, ?, ?, ?, 'committed', current_timestamp, ?)""",
@@ -1018,27 +1023,36 @@ def run_analysis(reporting_period: date, platforms: list[str] | None = None) -> 
     names = sorted(set(selected_platforms(json.dumps(platforms or []))))
     platforms_json = json.dumps(names, ensure_ascii=False, separators=(',', ':'))
     with DB_LOCK, database_connection() as db:
-        input_fingerprint = db.execute("""SELECT md5(string_agg(platform_name || ':' || sha256, '|' ORDER BY platform_name, sha256))
+        input_fingerprint = db.execute("""SELECT md5(string_agg(platform_name || ':' || sha256 || ':' || submission_id::VARCHAR || ':' || mutation_seq::VARCHAR, '|' ORDER BY platform_name, sha256, submission_id))
             FROM submissions WHERE reporting_period = ? AND status = 'committed'
             AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))""", [reporting_period, bool(names), names]).fetchone()[0] or hashlib.sha256(b"").hexdigest()
         existing = db.execute("SELECT run_id, summary_json FROM analysis_runs WHERE reporting_period=? AND platforms_json=? AND input_fingerprint=? AND status='completed'", [reporting_period, platforms_json, input_fingerprint]).fetchone()
         if existing:
             return {"run_id": str(existing[0]), "reused": True}
         run_id = str(uuid.uuid4())
-        db.execute("INSERT INTO analysis_runs(run_id, reporting_period, status, input_fingerprint, platforms_json) VALUES (?, ?, 'running', ?, ?)",
-                   [run_id, reporting_period, input_fingerprint, platforms_json])
-        rows = db.execute("""SELECT platform_name, count(*), sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0),
-            sum(CASE WHEN days_past_due > 90 THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0),
-            sum(CASE WHEN quality_code IN (3,4,5) THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0),
-            sum(CASE WHEN quality_code IN (1,2,3,4,5) THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0)
-            FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) GROUP BY platform_name""", [reporting_period, bool(names), names]).fetchall()
-        summary = [{"platform_name": name, "loan_rows": count, "outstanding_amount": str(total) if total is not None else None,
-                    "twp90_amount": str(twp) if twp is not None else None, "npf_gross_amount": str(npf) if npf is not None else None,
-                    "valid_kol_outstanding": str(valid) if valid is not None else None} for name, count, total, twp, npf, valid in rows]
-        db.execute("UPDATE analysis_runs SET status='completed', summary_json=?, completed_at=current_timestamp WHERE run_id=?",
-                   [json.dumps(summary), run_id])
-        db.execute("INSERT INTO audit_events VALUES (?, 'analysis_completed', ?, current_timestamp)",
-                   [str(uuid.uuid4()), json.dumps({"period": reporting_period.isoformat(), "run_id": run_id})])
+        db.execute("BEGIN TRANSACTION")
+        try:
+            db.execute("INSERT INTO analysis_runs(run_id, reporting_period, status, input_fingerprint, platforms_json) VALUES (?, ?, 'running', ?, ?)",
+                       [run_id, reporting_period, input_fingerprint, platforms_json])
+            db.execute("""INSERT INTO analysis_run_inputs SELECT ?, s.submission_id, s.platform_name, s.sha256, f.file_name, s.mutation_seq
+                FROM submissions s JOIN source_files f ON f.file_id=s.file_id WHERE s.reporting_period=? AND s.status='committed'
+                AND (NOT ? OR s.platform_name IN (SELECT UNNEST(?::VARCHAR[])))""", [run_id, reporting_period, bool(names), names])
+            rows = db.execute("""SELECT platform_name, count(*), sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0),
+                sum(CASE WHEN days_past_due > 90 THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0),
+                sum(CASE WHEN quality_code IN (3,4,5) THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0),
+                sum(CASE WHEN quality_code IN (1,2,3,4,5) THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0)
+                FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) GROUP BY platform_name""", [reporting_period, bool(names), names]).fetchall()
+            summary = [{"platform_name": name, "loan_rows": count, "outstanding_amount": str(total) if total is not None else None,
+                        "twp90_amount": str(twp) if twp is not None else None, "npf_gross_amount": str(npf) if npf is not None else None,
+                        "valid_kol_outstanding": str(valid) if valid is not None else None} for name, count, total, twp, npf, valid in rows]
+            db.execute("UPDATE analysis_runs SET status='completed', summary_json=?, completed_at=current_timestamp WHERE run_id=?",
+                       [json.dumps(summary), run_id])
+            db.execute("INSERT INTO audit_events VALUES (?, 'analysis_completed', ?, current_timestamp)",
+                       [str(uuid.uuid4()), json.dumps({"period": reporting_period.isoformat(), "run_id": run_id})])
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
     return {"run_id": run_id, "reused": False}
 
 
@@ -1061,6 +1075,18 @@ def analysis_history(reporting_period: date, platforms_json: str = ""):
     return {"items": [{"run_id": str(row[0]), "status": row[1],
                         "started_at": row[2].isoformat() + 'Z' if row[2] else None,
                         "completed_at": row[3].isoformat() + 'Z' if row[3] else None} for row in rows]}
+
+
+@app.get("/api/v1/analysis-runs/{run_id}")
+def analysis_detail(run_id: uuid.UUID):
+    with DB_LOCK, database_connection() as db:
+        run = db.execute("SELECT reporting_period, status, platforms_json, input_fingerprint, summary_json FROM analysis_runs WHERE run_id=?", [str(run_id)]).fetchone()
+        if not run:
+            raise HTTPException(404, "Analisis tidak ditemukan.")
+        rows = db.execute("SELECT submission_id, platform_name, sha256, file_name, mutation_seq FROM analysis_run_inputs WHERE run_id=? ORDER BY platform_name, file_name", [str(run_id)]).fetchall()
+    return {"run_id": str(run_id), "reporting_period": run[0].isoformat(), "status": run[1],
+            "platforms": json.loads(run[2]), "input_fingerprint": run[3], "summary": json.loads(run[4]) if run[4] else None,
+            "inputs": [{"submission_id": str(row[0]), "platform_name": row[1], "sha256": row[2], "file_name": row[3], "mutation_seq": row[4]} for row in rows]}
 
 
 def selected_platforms(value: str) -> list[str]:
