@@ -36,7 +36,7 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 | NIK/credit-grade and quality comparisons | Partial: borrower KOL flags on Dashboard; separate web comparison, credit-grade behavior, detail and exports missing. |
 | Loan list, detail, create, edit, delete | Partial: list, search, pagination and basic create/edit/delete exist with analysis invalidation; source-column detail is available; full editable fields and baseline reconciliation remain missing. |
 | Submission upload, status, preview, validation, issues, commit, delete | Partial: local discovery/review/commit only; session history and deletion exist; job status, versioning and detailed issues are missing. |
-| Operators and settings | Missing. |
+| Operators and settings | Partial: local storage and privacy status are displayed; operator/reference configuration and other web controls remain missing. |
 | Analysis runs, coverage, findings and scenario catalog | Partial: monthly analysis can be started manually and its latest history displayed; full web run history, findings and scenario catalog remain missing. |
 | Resume and month comparisons | Partial: a dashboard comparison shows monthly TWP/NPF positions; full web resume and comparison parity remain missing. |
 | CSV/XLSX exports and evidence | Partial: dashboard XLSX includes summary, lender, borrower and loan sheets; loan CSV export also exists; full web export/evidence parity remains missing. |

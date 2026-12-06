@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 import calendar
+import codecs
 import csv
 import tempfile
 import re
@@ -704,7 +705,7 @@ def iter_source_rows(path: Path, sheet_name: str | None = None):
             sample = raw.read(65536)
             encoding = "utf-8-sig"
             try:
-                sample.decode(encoding)
+                codecs.getincrementaldecoder(encoding)().decode(sample, final=False)
             except UnicodeDecodeError:
                 encoding = "cp1252"
         try:

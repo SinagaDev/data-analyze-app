@@ -161,6 +161,14 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertEqual(main.list_submissions()['items'][0]['status'], 'committed')
         self.assertEqual(main.dashboard_summary(date(2026, 10, 1))['platforms'][0]['outstanding_amount'], 100)
 
+    def test_utf8_character_split_at_encoding_sample_boundary(self):
+        path = self.root / 'encoding.csv'
+        header = 'Nama Pemberi Dana,Nomor Identitas Penerima Dana,Nominal Sisa Pendanaan Berjalan\n'
+        prefix = header + 'x' * (65535 - len(header.encode('utf-8')))
+        path.write_bytes((prefix + '€' + ',1234560101900001,100\n').encode('utf-8'))
+        _, rows, _ = main.iter_source_rows(path)
+        self.assertTrue(next(rows)[1][0].endswith('€'))
+
     def test_borrower_strict_thresholds_and_kol_differences(self):
         from uuid import uuid4
         rows = []
