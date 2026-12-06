@@ -22,7 +22,7 @@ Audit: 6 December 2026. Scope: desktop PRD D1–D17 in `PRD.md` and the current 
 | D12 export, privacy and network | Not complete | Dashboard XLSX export, formula escaping, masked identity, export audit and a close warning are implemented; loan CSV export is also present. macOS native Quit and window close were exercised; close with session data prompted before exit. Full export parity, Windows close-flow and large export verification remain. Local/offline architecture requires security testing. |
 | D13 performance | Not complete | Local synthetic benchmark below is preliminary. A synthetic 1m-row Mac import was measured; Windows, 500 MB, large XLSX/export and clean-machine measurements remain. |
 | D14 acceptance | Not complete | See acceptance matrix below; no full AC has been signed off. |
-| D15 release | Partial | The v0.1.10 GitHub prerelease contains Apple Silicon and Intel DMGs, a Windows x64 EXE, and an MSI. All three native build runners and their backend test steps passed; release publishing succeeded (run 47666654540). The v0.1.9 Apple Silicon DMG was downloaded, mounted and launched; the service became ready, and native review saved a CSV validation report. Windows installer execution, clean-machine installs, code signing and macOS notarization remain unverified; release gate remains open. |
+| D15 release | Partial | The v0.1.11 GitHub prerelease contains Apple Silicon and Intel DMGs, a Windows x64 EXE, and an MSI. All three build runners and backend test steps passed in run 47668738231. GitHub blocked the automatic publish job because of account billing/spending-limit status, so the verified workflow artifacts were manually uploaded and the release assets were checked. A local v0.1.11 Apple Silicon DMG was mounted, launched, and verified through service startup and Quit shutdown. Windows installer execution, clean-machine installs, code signing and macOS notarization remain unverified; release gate remains open. |
 | D16 risks | Open | Data semantics, full parity, secure lifecycle, performance and native release risks remain. |
 | D17 decisions and assumptions | Partial | Session reset, no app login/Monitoring and public-link model are represented; outstanding domain assumptions require reconciliation and owner review. |
 
@@ -46,7 +46,7 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 
 | AC | Status and evidence |
 |---|---|
-| 01 | Partial: downloaded v0.1.8 Apple Silicon DMG starts the local service and presents the upload dashboard; native Quit closes the empty session. Clean-machine install/reopen and Windows native start/close remain unverified. |
+| 01 | Partial: downloaded v0.1.8 and locally built v0.1.11 Apple Silicon DMGs start the local service and present the upload dashboard; v0.1.11 native Quit closes the app and sidecar. Clean-machine install/reopen and Windows native start/close remain unverified. |
 | 02 | Partial: recursive scanner exists; no complete mixed-folder native test. |
 | 03 | Partial: automated valid/corrupt CSV batch test confirms independent commits; review warnings/errors can be saved to a tested formula-safe CSV validation report. The v0.1.9 DMG smoke test confirmed the native UI save flow with synthetic input; complete batch-count acceptance remains unverified. |
 | 04 | Partial: a synthetic two-part replacement test confirms only the selected part is superseded and failed replacement rolls back; full lineage UI and native E2E remain. |
@@ -58,7 +58,7 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 | 12 | Not run: web versus desktop golden-data reconciliation. |
 | 13 | Partial: XLSX sheets split at Excel row limit; exceeding that limit has not been tested. |
 | 14 | Partial: wrong-token, origin and Host checks are covered by TestClient; native/local-origin and arbitrary-path threat tests remain. |
-| 15 | Partial: dashboard XLSX and close warning exist; on macOS, close with imported synthetic data prompted to export first and native Quit closed the empty session. Save/close/reopen cleanup and Windows lifecycle remain unverified. |
+| 15 | Partial: dashboard XLSX and close warning exist; on macOS, close with imported synthetic data prompted to export first and v0.1.11 native Quit closed the empty session and sidecar. Save/close/reopen cleanup and Windows lifecycle remain unverified. |
 | 16 | Partial: mocked public SharePoint discovery tests; live Anyone link and offline end-to-end tests not run. |
 
 ## Validation in this audit
@@ -77,9 +77,11 @@ Desktop column mapping now recognizes the complete 42-header Outstanding Pendana
 
 Validation for v0.1.10: `backend/.venv/bin/python -m unittest discover -s backend/tests -q` passed all 40 tests; `npm run build` passed Svelte diagnostics (0 errors, 0 warnings) and Vite; `cargo check --manifest-path src-tauri/Cargo.toml` succeeded; `git diff --check` succeeded. GitHub Actions repeated backend tests on all three release runners.
 
-Version 0.1.10 was built and published as a GitHub prerelease. Run 47666654540 passed on macOS Apple Silicon, macOS Intel and Windows x64; every runner passed the backend test step. The release page contains both `.dmg` files, the Windows `.exe`, and its MSI. The application has not yet been launched from the v0.1.10 Windows installer or the two new DMGs.
+Version 0.1.10 was built and published as a GitHub prerelease. Run 47666654540 passed on macOS Apple Silicon, macOS Intel and Windows x64; every runner passed the backend test step. The release page contains both `.dmg` files, the Windows `.exe`, and its MSI. The application has not yet been launched from the v0.1.10 Windows installer or Intel DMG.
 
 The v0.1.10 native smoke test exposed that Quit closed the window but left the PyInstaller sidecar alive. Tauri Shell killed only the wrapper process by default. v0.1.11 enables process-group/job-object cleanup and was rebuilt locally; opening that DMG, waiting for “Layanan lokal siap”, then issuing Cmd+Q caused the app to quit and left no process from that mounted app path. The mounted image ejected cleanly. Windows native Quit remains to be verified.
+
+The v0.1.11 macOS Apple Silicon, macOS Intel, and Windows x64 installer jobs all succeeded, including each runner's backend test step. The workflow's publish job was blocked by GitHub account billing/spending-limit status. The three workflow artifacts were downloaded and manually published to [the v0.1.11 prerelease](https://github.com/SinagaDev/data-analyze-app/releases/tag/v0.1.11), then its four asset names were verified.
 
 For v0.1.9, the GitHub prerelease workflow completed successfully on Apple Silicon, Intel macOS, and Windows x64. All three runners passed the backend test step; the release contains `Nominatif.Analyst_0.1.9_aarch64.dmg`, `Nominatif.Analyst_0.1.9_x64.dmg`, `Nominatif.Analyst_0.1.9_x64-setup.exe`, and the Windows MSI. The Apple Silicon DMG was downloaded from that release and the native report-export flow was exercised with synthetic data. The app is unsigned and macOS is not notarized, so this is not a clean-machine installation result. Windows native launch and the SharePoint live Anyone-link flow have not been verified.
 
