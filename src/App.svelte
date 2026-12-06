@@ -43,14 +43,15 @@
   let comparisonMonth = dashboardMonth
   let comparison: { current: Summary; previous: Summary } | null = null
   type Evidence = { platform_name: string; lender_name: string | null; loan_id: string | null; contract_no: string | null; quality_code: number | null; days_past_due: number | null; outstanding_amount: string | null; source_file: string; source_row_no: number }
-  let evidenceBorrower: Borrower | null = null
+  type EvidencePerson = Pick<Borrower, 'borrower_key' | 'borrower_name' | 'borrower_ref'>
+  let evidenceBorrower: EvidencePerson | null = null
   let evidenceItems: Evidence[] = []
   let evidenceTotal = 0
   let evidenceOffset = 0
   let evidenceMonth = ''
   let evidencePlatforms: string[] = []
 
-  async function showEvidence(borrower: Borrower, offset = 0) {
+  async function showEvidence(borrower: EvidencePerson, offset = 0) {
     evidenceBorrower = borrower
     evidenceOffset = offset
     const params = new URLSearchParams({ reporting_period: `${evidenceMonth}-01`, borrower_key: borrower.borrower_key,
@@ -62,7 +63,7 @@
     } catch (error) { serviceError = error instanceof Error ? error.message : 'Rincian pinjaman gagal dimuat.' }
   }
 
-  function openEvidence(borrower: Borrower) {
+  function openEvidence(borrower: EvidencePerson) {
     serviceError = ''
     evidenceMonth = dashboardMonth
     evidencePlatforms = [...selectedPlatforms]
@@ -209,7 +210,7 @@
     }
   }
 
-  let view: 'dashboard' | 'loans' | 'submissions' | 'settings' = 'dashboard'
+  let view: 'dashboard' | 'loans' | 'submissions' | 'settings' | 'comparisons' = 'dashboard'
   type Loan = { platform_name: string; lender_name: string | null; borrower_name: string | null; borrower_ref: string | null; loan_id: string | null; outstanding_amount: string | null; quality_code: number | null; days_past_due: number | null; source_file: string; source_row_no: number; submission_id: string; contract_no: string | null; credit_grade: string | null }
   type Submission = { submission_id: string; platform_name: string; reporting_period: string; file_name: string; accepted_rows: number; created_at: string; status: string; replaces_submission_id: string | null }
   let loans: Loan[] = []
@@ -217,6 +218,22 @@
   let loanOffset = 0
   let loanSearch = ''
   let submissions: Submission[] = []
+  type GradeComparison = { borrower_key: string; borrower_name: string; borrower_ref: string; within_difference: boolean; across_difference: boolean; platforms: { platform_name: string; grades: string[] | null }[] }
+  let grades: GradeComparison[] = []
+  let gradeSearch = ''
+  let gradeOffset = 0
+  let gradeTotal = 0
+  let gradeMissing = 0
+
+  async function loadGradeComparisons() {
+    try {
+      const params = new URLSearchParams({ reporting_period: `${dashboardMonth}-01`, platforms_json: JSON.stringify(selectedPlatforms), search: gradeSearch, limit: '50', offset: String(gradeOffset) })
+      const result = await api<{ items: GradeComparison[]; total: number; missing_identity_rows: number }>(`/comparisons/credit-grade?${params}`)
+      grades = result.items
+      gradeTotal = result.total
+      gradeMissing = result.missing_identity_rows
+    } catch (error) { serviceError = error instanceof Error ? error.message : 'Perbandingan Credit Grade gagal dimuat.' }
+  }
 
   async function loadLoans() {
     try {
@@ -245,6 +262,7 @@
     serviceError = ''
     if (next === 'loans') { loanOffset = 0; await Promise.all([loadLoans(), loadSubmissions()]) }
     if (next === 'submissions') await loadSubmissions()
+    if (next === 'comparisons') { gradeOffset = 0; await loadGradeComparisons() }
     if (next === 'dashboard') await refreshDashboard()
     if (next === 'settings') {
       try { storage = (await api<{ storage: typeof storage }>('/session/status')).storage }
@@ -427,14 +445,14 @@
     <div class="rail-label">WORKSPACE</div>
     <button class:active={view === "dashboard"} class="nav" onclick={() => setView("dashboard")}>◫ <span>Dashboard</span></button>
     <button class:active={view === "loans"} class="nav" onclick={() => setView("loans")}>▤ <span>Data pinjaman</span></button>
-    <button class="nav" disabled title="Belum tersedia">⇄ <span>NIK & kualitas berbeda</span></button>
+    <button class:active={view === "comparisons"} class="nav" onclick={() => setView("comparisons")}>⇄ <span>NIK & kualitas berbeda</span></button>
     <button class:active={view === "submissions"} class="nav" onclick={() => setView("submissions")}>▧ <span>Submission</span></button>
     <button class:active={view === "settings"} class="nav" onclick={() => setView("settings")}>⚙ <span>Pengaturan</span></button>
     <div class="rail-bottom"><span class:online={serviceReady}></span> {serviceReady ? 'Layanan lokal siap' : 'Menghubungkan'}</div>
   </aside>
 
   <main>
-    <header><div><div class="eyebrow">NOMINATIF ANALYST / DESKTOP</div><h1>{view === "dashboard" ? "Dashboard" : view === "loans" ? "Data pinjaman" : view === "submissions" ? "Submission" : "Pengaturan"}</h1></div><div class="period">Sesi analisis lokal <span>·</span> Data dibersihkan saat aplikasi dibuka kembali</div></header>
+    <header><div><div class="eyebrow">NOMINATIF ANALYST / DESKTOP</div><h1>{view === "dashboard" ? "Dashboard" : view === "loans" ? "Data pinjaman" : view === "submissions" ? "Submission" : view === "comparisons" ? "NIK & kualitas berbeda" : "Pengaturan"}</h1></div><div class="period">Sesi analisis lokal <span>·</span> Data dibersihkan saat aplikasi dibuka kembali</div></header>
     {#if serviceError}<div class="alert">{serviceError}</div>{/if}
     {#if statusMessage}<div class="notice">{statusMessage}</div>{/if}
     {#if importJobId}<div class="notice">{importProgress || 'Menyiapkan impor…'} <button class="secondary" onclick={cancelImport} disabled={cancelRequested}>{cancelRequested ? 'Membatalkan…' : 'Batalkan impor'}</button></div>{/if}
@@ -488,6 +506,12 @@
         <div class="borrower-filters"><input type="month" bind:value={dashboardMonth} onchange={() => { loanOffset = 0; loadLoans() }} aria-label="Periode pinjaman" /><input bind:value={loanSearch} placeholder="Cari platform, lender, borrower atau ID pinjaman" aria-label="Cari pinjaman" onkeydown={(event) => { if (event.key === 'Enter') { loanOffset = 0; loadLoans() } }} /><button class="secondary" onclick={() => { loanOffset = 0; loadLoans() }}>Cari</button></div>
         <div class="table-wrap"><table><thead><tr><th>Platform</th><th>Lender</th><th>Borrower</th><th>ID pinjaman</th><th>Outstanding</th><th>KOL / DPD</th><th>Sumber</th><th>Aksi</th></tr></thead><tbody>{#each loans as loan}<tr><td>{loan.platform_name}</td><td>{loan.lender_name ?? '—'}</td><td>{loan.borrower_name ?? '—'}<small>{loan.borrower_ref ?? 'Tidak dapat dicocokkan'}</small></td><td>{loan.loan_id ?? '—'}</td><td>{loan.outstanding_amount == null ? 'N/A' : `Rp ${Number(loan.outstanding_amount).toLocaleString('id-ID')}`}</td><td>{loan.quality_code ?? '—'} / {loan.days_past_due ?? '—'}</td><td>{loan.source_file}<small>Baris {loan.source_row_no}</small></td><td><button class="secondary" onclick={() => showSource(loan)} disabled={busy}>Sumber</button> <button class="secondary" onclick={() => editLoan(loan)} disabled={busy}>Ubah</button> <button class="secondary" onclick={() => deleteLoan(loan)} disabled={busy}>Hapus</button></td></tr>{/each}</tbody></table></div>
         <div class="pagination"><span>{loanTotal.toLocaleString('id-ID')} pinjaman</span><div><button class="secondary" disabled={loanOffset === 0} onclick={() => { loanOffset = Math.max(0, loanOffset - 50); loadLoans() }}>Sebelumnya</button><button class="secondary" disabled={loanOffset + 50 >= loanTotal} onclick={() => { loanOffset += 50; loadLoans() }}>Berikutnya</button></div></div>
+      </section>
+    {:else if view === 'comparisons'}
+      <section class="analysis-section"><div class="section-heading"><div><h2>Perbedaan Credit Grade</h2><p>Label dinormalisasi untuk perbandingan; perbedaan label tidak menyatakan urutan risiko. Identitas tidak dapat dicocokkan: {gradeMissing.toLocaleString('id-ID')} baris.</p></div><button class="secondary" onclick={() => { borrowerCriterion = 'quality_different'; borrowerOffset = 0; setView('dashboard') }}>Lihat KOL berbeda di Dashboard</button></div>
+        <div class="borrower-filters"><input type="month" bind:value={dashboardMonth} onchange={() => { selectedPlatforms = []; gradeOffset = 0; loadGradeComparisons() }} aria-label="Periode Credit Grade" /><input bind:value={gradeSearch} placeholder="Cari borrower atau identitas tersamarkan" aria-label="Cari Credit Grade" /><button class="secondary" onclick={() => { gradeOffset = 0; loadGradeComparisons() }}>Cari</button></div>
+        <div class="table-wrap"><table><thead><tr><th>Borrower</th><th>Perbedaan</th><th>Platform dan label Credit Grade</th></tr></thead><tbody>{#each grades as item (item.borrower_key)}<tr><td><button class="secondary" onclick={() => openEvidence(item)}>{item.borrower_name || 'Nama tidak tersedia'}</button><small>{item.borrower_ref}</small></td><td>{#if item.within_difference}<span class="flag">Dalam platform</span>{/if}{#if item.across_difference}<span class="flag">Lintas platform</span>{/if}</td><td>{#each item.platforms as platform}<span class="kol-chip">{platform.platform_name} · {platform.grades?.join(', ') || 'Tidak diketahui'}</span>{/each}</td></tr>{/each}</tbody></table></div>
+        <div class="pagination"><span>{gradeTotal.toLocaleString('id-ID')} borrower cocok</span><div><button class="secondary" disabled={gradeOffset === 0} onclick={() => { gradeOffset = Math.max(0, gradeOffset - 50); loadGradeComparisons() }}>Sebelumnya</button><button class="secondary" disabled={gradeOffset + 50 >= gradeTotal} onclick={() => { gradeOffset += 50; loadGradeComparisons() }}>Berikutnya</button></div></div>
       </section>
     {:else if view === 'submissions'}
       <section class="analysis-section"><div class="section-heading"><div><h2>Submission sesi ini</h2><p>Menghapus submission hanya menghapus data dari sesi, bukan file sumber.</p></div></div>

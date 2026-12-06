@@ -33,7 +33,7 @@ Comparison is against `../data-analyze/frontend/src/lib/components/app-sidebar.s
 | Existing surface/API group | Desktop status |
 |---|---|
 | Dashboard, periods and selectors | Partial: per-month summary and three dashboard sections; month/platform filters, scope-aware manual analysis and XLSX export exist; full run controls and evidence remain. |
-| NIK/credit-grade and quality comparisons | Partial: borrower KOL flags on Dashboard; separate web comparison, credit-grade behavior, detail and exports missing. |
+| NIK/credit-grade and quality comparisons | Partial: KOL flags on Dashboard and separate normalized Credit Grade comparison with borrower evidence exist; complete web filters, exports and golden reconciliation remain. |
 | Loan list, detail, create, edit, delete | Partial: list, search, pagination and basic create/edit/delete exist with analysis invalidation; source-column detail is available; full editable fields and baseline reconciliation remain missing. |
 | Submission upload, status, preview, validation, issues, commit, delete | Partial: local discovery/review/commit only; session history and deletion exist; job status, versioning and detailed issues are missing. |
 | Operators and settings | Partial: local storage and privacy status are displayed; operator/reference configuration and other web controls remain missing. |

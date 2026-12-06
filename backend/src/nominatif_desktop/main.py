@@ -1336,6 +1336,38 @@ def borrower_loans(reporting_period: date, borrower_key: str, platforms_json: st
         "outstanding_amount": str(r[6]) if r[6] is not None else None, "source_file": r[7], "source_row_no": r[8]} for r in rows]}
 
 
+@app.get("/api/v1/comparisons/credit-grade")
+def credit_grade_comparisons(reporting_period: date, platforms_json: str = "", search: str = "", offset: int = 0, limit: int = 50):
+    names = selected_platforms(platforms_json)
+    offset, limit = max(offset, 0), min(max(limit, 1), 200)
+    query = f"%{search.strip().casefold()[:100]}%"
+    sql = """WITH platform_grades AS (
+        SELECT borrower_match_key, platform_name, min(borrower_name) AS borrower_name, min(borrower_ref) AS borrower_ref,
+            list_sort(list_distinct(list(lower(trim(credit_grade))) FILTER (WHERE nullif(trim(credit_grade),'') IS NOT NULL))) AS grades
+        FROM current_loans WHERE reporting_period=? AND borrower_match_key IS NOT NULL
+            AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
+        GROUP BY borrower_match_key, platform_name
+    ), grouped AS (
+        SELECT borrower_match_key, min(borrower_name) AS borrower_name, min(borrower_ref) AS borrower_ref,
+            bool_or(len(grades)>1) AS within_difference,
+            count(*) FILTER (WHERE grades IS NOT NULL AND len(grades)>0) AS platform_count,
+            count(DISTINCT to_json(grades)) FILTER (WHERE grades IS NOT NULL AND len(grades)>0) AS set_count,
+            list(struct_pack(platform_name := platform_name, grades := grades)) AS platforms
+        FROM platform_grades GROUP BY borrower_match_key
+    ) SELECT * FROM grouped WHERE (within_difference OR (platform_count>1 AND set_count>1))
+      AND (lower(coalesce(borrower_name,'')) LIKE ? OR lower(coalesce(borrower_ref,'')) LIKE ?)
+    """
+    params = [reporting_period, bool(names), names, query, query]
+    with DB_LOCK, database_connection() as db:
+        total = db.execute(f"SELECT count(*) FROM ({sql}) q", params).fetchone()[0]
+        rows = db.execute(sql + " ORDER BY borrower_name, borrower_match_key LIMIT ? OFFSET ?", [*params, limit, offset]).fetchall()
+        missing = db.execute("""SELECT count(*) FROM current_loans WHERE reporting_period=? AND borrower_match_key IS NULL
+                               AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))""", [reporting_period, bool(names), names]).fetchone()[0]
+    return {"total": total, "missing_identity_rows": missing, "items": [{"borrower_key": row[0], "borrower_name": row[1],
+        "borrower_ref": row[2], "within_difference": bool(row[3]), "across_difference": row[4] > 1 and row[5] > 1,
+        "platforms": row[6]} for row in rows]}
+
+
 @app.post("/api/v1/exports/dashboard")
 def export_dashboard(payload: ExportRequest):
     from openpyxl import Workbook

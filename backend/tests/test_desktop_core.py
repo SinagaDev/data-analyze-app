@@ -440,6 +440,25 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertEqual(others['borrower_count'], 1)
         self.assertEqual(others['loan_count'], 50)
 
+    def test_credit_grade_comparison_is_separate_from_kol(self):
+        from uuid import uuid4
+        rows = []
+        def add(key, platform, grade, kol):
+            rows.append((str(uuid4()), 1, platform, None, None, 'Lender', key, '••••0001', key,
+                         None, None, grade, 0, 100, kol, 'fixture.csv', date(2026, 10, 1)))
+        add('across', 'A', 'A', 1); add('across', 'B', 'B', 1)
+        add('within', 'A', 'A', 1); add('within', 'A', 'B', 1)
+        add('same', 'A', 'A', 1); add('same', 'B', 'a', 3)
+        self.insert_loans(rows)
+        result = main.credit_grade_comparisons(date(2026, 10, 1))
+        by_name = {item['borrower_name']: item for item in result['items']}
+        self.assertEqual(set(by_name), {'across', 'within'})
+        self.assertTrue(by_name['across']['across_difference'])
+        self.assertTrue(by_name['within']['within_difference'])
+        self.assertFalse(by_name['within']['across_difference'])
+        scoped = main.credit_grade_comparisons(date(2026, 10, 1), '["A"]')
+        self.assertEqual([item['borrower_name'] for item in scoped['items']], ['within'])
+
     def test_csv_export_scopes_rows_and_protects_source(self):
         from uuid import uuid4
         first = self.create_csv('first.csv', [['=formula', '1234560101900001', '100', '1', '0']])
