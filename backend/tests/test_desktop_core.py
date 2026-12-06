@@ -201,11 +201,30 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertEqual(review['items'][0]['unmapped_columns'], [])
         payload = {'path': str(path), 'platform_name': 'A', 'reporting_period': '2026-10-01',
                    'expected_sha256': main.safe_candidate(str(path))['sha256'], 'header_row': 3, 'column_mapping': mapping}
-        self.assertEqual(main.imports_commit(main.CommitRequest(files=[payload]))['committed'], 1)
+        imported = main.imports_commit(main.CommitRequest(files=[payload]))
+        self.assertEqual(imported['committed'], 1)
         self.assertEqual(main.dashboard_summary(date(2026, 10, 1))['platforms'][0]['npf_gross_amount'], 100)
         self.assertEqual(main.list_submissions()['items'][0]['import_options']['header_row'], 3)
         self.assertEqual(main.list_submissions()['items'][0]['import_options']['column_mapping'], mapping)
+        source = main.loan_source(__import__('uuid').UUID(imported['items'][0]['submission_id']), 4)
+        self.assertEqual(source['canonical_values']['lender_name'], 'Lender')
+        self.assertEqual(source['canonical_values']['quality_code'], '3')
+        self.assertEqual(source['canonical_values']['outstanding_amount'], '100')
         with self.assertRaises(ValueError): main.map_columns(inspection['headers'], {'lender_name': 0, 'outstanding_amount': 0})
+
+    def test_all_prd_outstanding_headers_are_recognized_for_mapping(self):
+        from nominatif_desktop.main import HEADERS
+        self.assertEqual(len(HEADERS), 42)
+        expected = {
+            'No': 'source_row_no', 'Kode Negara': 'lender_country_code',
+            'Kode Jenis Kelamin': 'borrower_gender_code', 'Nama Produk Pendanaan': 'product_name',
+            'Tenor': 'tenor_value', 'Pokok Pendanaan': 'principal_amount',
+            'Kode Sifat Pendanaan': 'loan_nature_code',
+        }
+        self.assertEqual({header: HEADERS[header] for header in expected}, expected)
+        mapping = main.map_columns(list(HEADERS), {})
+        self.assertEqual(len(mapping), 42)
+        self.assertEqual(mapping['outstanding_amount'], list(HEADERS).index('Nominal Sisa Pendanaan Berjalan'))
 
     def test_borrower_strict_thresholds_and_kol_differences(self):
         from uuid import uuid4
@@ -594,6 +613,7 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertNotIn('1234560101900001', str(source))
         with main.database_connection() as db:
             self.assertIn('1234560101900001', db.execute('SELECT source_values FROM loan_source_values').fetchone()[0])
+            self.assertIn('borrower_identity_no', db.execute('SELECT canonical_values FROM loan_source_values').fetchone()[0])
         main.delete_loan(UUID(sid), 2)
         with main.database_connection() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM loan_source_values').fetchone()[0], 0)

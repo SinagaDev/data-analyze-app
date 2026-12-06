@@ -332,13 +332,13 @@
   }
 
   let loanDialog = false
-  let sourceDetail: { loan: Loan; items: [string, string | null][]; source_available: boolean; sheet_name: string | null } | null = null
+  let sourceDetail: { loan: Loan; items: [string, string | null][]; canonical_values: Record<string, string | null>; source_available: boolean; sheet_name: string | null } | null = null
   let editingLoan: Loan | null = null
   let loanForm = { submission_id: '', lender_name: '', borrower_name: '', borrower_identity_no: '', loan_id: '', contract_no: '', credit_grade: '', days_past_due: '', outstanding_amount: '', quality_code: '' }
 
   async function showSource(loan: Loan) {
     try {
-      const result = await api<{ items: [string, string | null][]; source_available: boolean; sheet_name: string | null }>(`/loans/${loan.submission_id}/${loan.source_row_no}/source`)
+      const result = await api<{ items: [string, string | null][]; canonical_values: Record<string, string | null>; source_available: boolean; sheet_name: string | null }>(`/loans/${loan.submission_id}/${loan.source_row_no}/source`)
       sourceDetail = { loan, ...result }
     } catch (error) { serviceError = error instanceof Error ? error.message : 'Sumber pinjaman tidak dapat dimuat.' }
   }
@@ -643,7 +643,7 @@
 {#if sourceDetail}
   <div class="modal-backdrop" role="presentation"><dialog open class="confirm-modal evidence-modal" aria-labelledby="source-title">
     <h2 id="source-title">Nilai sumber pinjaman</h2><p>{sourceDetail.loan.source_file}{sourceDetail.sheet_name ? ` · sheet ${sourceDetail.sheet_name}` : ''} · baris {sourceDetail.loan.source_row_no}. Nilai berikut berasal dari file saat impor; perubahan manual tidak mengubah file sumber.</p>
-    {#if sourceDetail.source_available}<div class="table-wrap"><table><thead><tr><th>Kolom sumber</th><th>Nilai</th></tr></thead><tbody>{#each sourceDetail.items as item}<tr><td>{item[0]}</td><td>{item[1] ?? '—'}</td></tr>{/each}</tbody></table></div>{:else}<p>Pinjaman dibuat manual; tidak ada baris sumber.</p>{/if}
+    {#if sourceDetail.source_available}<div class="table-wrap"><table><thead><tr><th>Field kanonis</th><th>Nilai tersimpan</th></tr></thead><tbody>{#each Object.entries(sourceDetail.canonical_values) as [field, value]}<tr><td>{field}</td><td>{value ?? '—'}</td></tr>{/each}</tbody></table></div><details><summary>Semua kolom sumber ({sourceDetail.items.length})</summary><div class="table-wrap"><table><thead><tr><th>Kolom sumber</th><th>Nilai</th></tr></thead><tbody>{#each sourceDetail.items as item}<tr><td>{item[0]}</td><td>{item[1] ?? '—'}</td></tr>{/each}</tbody></table></div></details>{:else}<p>Pinjaman dibuat manual; tidak ada baris sumber.</p>{/if}
     <div class="confirm-actions"><button class="secondary" onclick={() => sourceDetail = null}>Tutup</button></div>
   </dialog></div>
 {/if}

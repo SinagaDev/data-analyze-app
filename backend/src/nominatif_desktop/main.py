@@ -48,11 +48,25 @@ SUPPORTED = {".csv", ".xlsx"}
 TEMP_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 MONTHS = {"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MEI": 5, "MAY": 5, "JUN": 6, "JUL": 7, "AGU": 8, "AUG": 8, "SEP": 9, "OKT": 10, "OCT": 10, "NOV": 11, "DES": 12, "DEC": 12}
 HEADERS = {
+    "No": "source_row_no",
     "ID Pemberi Dana": "lender_id", "Nomor Identitas Pemberi Dana": "lender_identity_no", "Nama Pemberi Dana": "lender_name",
+    "Kode Negara": "lender_country_code", "Kode Status Pemberi Dana": "lender_status_code", "Kode Jenis Pemberi Dana": "lender_type_code",
     "ID Penerima Dana": "borrower_id", "Nomor Identitas Penerima Dana": "borrower_identity_no",
-    "Nama Penerima Dana": "borrower_name", "Tanggal Lahir": "borrower_birth_date", "ID Pinjaman": "loan_id", "Nomor Kontrak": "contract_no",
-    "Credit Grade": "credit_grade", "Hari Keterlambatan": "days_past_due",
-    "Nominal Sisa Pendanaan Berjalan": "outstanding_amount", "Kode Kualitas Pendanaan": "quality_code",
+    "Nama Penerima Dana": "borrower_name", "Tanggal Lahir": "borrower_birth_date", "Kode Jenis Kelamin": "borrower_gender_code",
+    "Nama Direksi Penerima Dana": "borrower_director_name", "Kode Sektor Ekonomi": "economic_sector_code", "Kode Provinsi": "province_code",
+    "ID Pinjaman": "loan_id", "Nomor Kontrak": "contract_no", "Nama Produk Pendanaan": "product_name",
+    "Kode Tujuan Penggunaan Pendanaan": "loan_purpose_code", "Credit Grade": "credit_grade", "Tanggal Kontrak": "contract_date",
+    "Tanggal Pencairan": "disbursement_date", "Tanggal Jatuh Tempo": "maturity_date", "Tenor": "tenor_value",
+    "Pokok Pendanaan": "principal_amount", "Nominal Pendanaan Yang Ditransfer": "transfer_amount",
+    "Nominal Pengembalian": "repayment_amount", "Nominal Biaya Platform": "platform_fee_amount",
+    "Nominal Bunga Yang Diterima Pemberi Dana": "lender_interest_amount",
+    "Nominal Bunga Yang Dikenakan Kepada Penerima Dana": "borrower_interest_amount",
+    "Denda Keterlambatan Per Hari": "daily_late_fee_amount", "Biaya Lainnya": "other_fee_amount",
+    "Kode Asuransi/Penjaminan": "insurance_code", "Kode Tipe Angsuran": "installment_type_code",
+    "Frekuensi Cicilan": "installment_frequency", "Kode Agunan": "collateral_code",
+    "Tanggal Pembayaran Berikutnya": "next_payment_date", "Nominal Pembayaran Berikutnya": "next_payment_amount",
+    "Hari Keterlambatan": "days_past_due", "Nominal Sisa Pendanaan Berjalan": "outstanding_amount",
+    "Kode Kualitas Pendanaan": "quality_code", "Kode Sifat Pendanaan": "loan_nature_code",
 }
 REQUIRED_HEADERS = {"lender_name", "borrower_identity_no", "outstanding_amount"}
 
@@ -114,7 +128,8 @@ def initialize_session() -> None:
                 PRIMARY KEY (submission_id, source_row_no)
             );
             CREATE TABLE loan_source_values (
-                submission_id UUID NOT NULL, source_row_no UBIGINT NOT NULL, source_values JSON NOT NULL, sheet_name VARCHAR,
+                submission_id UUID NOT NULL, source_row_no UBIGINT NOT NULL, source_values JSON NOT NULL,
+                canonical_values JSON NOT NULL, sheet_name VARCHAR,
                 PRIMARY KEY (submission_id, source_row_no)
             );
             CREATE VIEW current_loans AS SELECT l.* FROM loans l JOIN submissions s
@@ -606,8 +621,16 @@ def loan_source(submission_id: uuid.UUID, row_no: int):
         exists = db.execute("SELECT 1 FROM loans WHERE submission_id=? AND source_row_no=?", [str(submission_id), row_no]).fetchone()
         if not exists:
             raise HTTPException(404, "Pinjaman tidak ditemukan.")
-        row = db.execute("SELECT source_values, sheet_name FROM loan_source_values WHERE submission_id=? AND source_row_no=?", [str(submission_id), row_no]).fetchone()
+        row = db.execute("SELECT source_values, canonical_values, sheet_name FROM loan_source_values WHERE submission_id=? AND source_row_no=?", [str(submission_id), row_no]).fetchone()
     values = json.loads(row[0]) if row else []
+    canonical_values = json.loads(row[1]) if row else {}
+    for field, value in canonical_values.items():
+        if value is None:
+            continue
+        if 'identity' in field or field.endswith('_nik'):
+            canonical_values[field] = f"••••{value[-4:]}" if len(value) >= 4 else '••••'
+        else:
+            canonical_values[field] = re.sub(r'(?<!\d)\d{16}(?!\d)', lambda match: '••••' + match.group()[-4:], value)
     for entry in values:
         if entry[1] is None:
             continue
@@ -615,7 +638,8 @@ def loan_source(submission_id: uuid.UUID, row_no: int):
             entry[1] = f"••••{entry[1][-4:]}" if len(entry[1]) >= 4 else '••••'
         else:
             entry[1] = re.sub(r'(?<!\d)\d{16}(?!\d)', lambda match: '••••' + match.group()[-4:], entry[1])
-    return {"items": values, "source_available": bool(row), "sheet_name": row[1] if row else None}
+    return {"items": values, "canonical_values": canonical_values,
+            "source_available": bool(row), "sheet_name": row[2] if row else None}
 
 
 @app.post("/api/v1/imports/discover")
@@ -1060,6 +1084,9 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                             values_writer = csv.writer(values_file, lineterminator="\n")
                             def write_row(row):
                                 csv_writer.writerow([null_marker if value is None else value for value in row])
+                            def write_source_row(row_no, source_values, canonical_values):
+                                values_writer.writerow([submission_id, row_no, json.dumps(source_values, ensure_ascii=False),
+                                                        json.dumps(canonical_values, ensure_ascii=False), source_sheet or ''])
                             for row_no, values in rows:
                                 if cancel and row_no % 1000 == 0 and cancel.is_set():
                                     raise ImportCancelled()
@@ -1083,7 +1110,11 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                                 source_values = [[str(headers[i]) if i < len(headers) and headers[i] else f"Kolom {i + 1}",
                                                   str(values[i]) if i < len(values) and values[i] is not None else None]
                                                  for i in range(max(len(headers), len(values)))]
-                                values_writer.writerow([submission_id, row_no, json.dumps(source_values, ensure_ascii=False), source_sheet or ''])
+                                canonical_values = {
+                                    field: str(values[column]).strip() if column < len(values) and values[column] not in (None, "") else None
+                                    for field, column in mapping.items()
+                                }
+                                write_source_row(row_no, source_values, canonical_values)
                         if count:
                             db.execute(f"COPY loans FROM ? (FORMAT CSV, AUTO_DETECT false, HEADER false, ESCAPE '\"', NULL '{null_marker}')", [str(staged_path)])
                             db.execute("COPY loan_source_values FROM ? (FORMAT CSV, AUTO_DETECT false, HEADER false, ESCAPE '\"')", [str(values_path)])
