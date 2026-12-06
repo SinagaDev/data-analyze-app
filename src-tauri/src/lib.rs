@@ -108,6 +108,7 @@ pub fn run() {
             let (events, child) = app
                 .shell()
                 .sidecar("nominatif-desktop-service")?
+                .set_process_group(true)
                 .env("NOMINATIF_DATA_DIR", data_dir.to_string_lossy().as_ref())
                 .env("NOMINATIF_SESSION_TOKEN", &token)
                 .env("NOMINATIF_PORT", "0")
