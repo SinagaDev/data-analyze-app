@@ -198,10 +198,12 @@
       if (!path) return
       busy = true
       serviceError = ''
-      const result = await api<{ loan_rows: number; borrower_rows?: number }>(format === 'xlsx' ? '/exports/dashboard' : '/exports/loans-csv', {
+      const result = await api<{ loan_rows?: number; lender_kol_rows?: number }>(format === 'xlsx' ? '/exports/dashboard' : '/exports/loans-csv', {
         method: 'POST', body: JSON.stringify({ path, reporting_period: `${dashboardMonth}-01`, platforms: selectedPlatforms, matrix_platforms: dashboardMatrixPlatforms }),
       })
-      statusMessage = `Ekspor selesai: ${result.loan_rows.toLocaleString('id-ID')} pinjaman${result.borrower_rows == null ? '' : ` dan ${result.borrower_rows.toLocaleString('id-ID')} borrower`}.`
+      statusMessage = format === 'xlsx'
+        ? `Ekspor selesai: ${result.lender_kol_rows?.toLocaleString('id-ID') ?? 0} baris lender/KOL.`
+        : `Ekspor selesai: ${result.loan_rows?.toLocaleString('id-ID') ?? 0} pinjaman.`
     } catch (error) {
       serviceError = error instanceof Error ? error.message : 'Ekspor gagal.'
     } finally { busy = false }

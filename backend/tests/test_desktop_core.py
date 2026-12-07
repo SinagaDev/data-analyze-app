@@ -349,7 +349,7 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertEqual(result['warning_count'], 60)
         self.assertEqual(len(result['warnings']), 50)
 
-    def test_export_contains_all_borrowers_masks_identity_and_escapes_formulas(self):
+    def test_dashboard_export_keeps_summary_sheets_only_and_escapes_formulas(self):
         from uuid import uuid4
         path = self.create_csv('source.csv', [['=bad()', '1234560101900001', '100', '3', '91']])
         self.assertEqual(self.commit(path)['committed'], 1)
@@ -359,17 +359,16 @@ class DesktopCoreTests(unittest.TestCase):
         destination = self.root.parent / f'{uuid4()}.xlsx'
         try:
             result = main.export_dashboard(main.ExportRequest(path=str(destination), reporting_period='2026-10-01'))
-            self.assertEqual(result['loan_rows'], 206)
-            self.assertEqual(result['borrower_rows'], 206)
-            book = load_workbook(destination, read_only=True, data_only=False)
+            self.assertEqual(result['lender_kol_rows'], 206)
+            book = load_workbook(destination, read_only=False, data_only=False)
             try:
-                loans = list(book['Pinjaman'].values)
-                self.assertEqual(len(loans), 207)
-                self.assertIn("'=bad()", [row[1] for row in loans[1:]])
-                self.assertTrue(all('1234560101900001' not in str(row) for row in loans))
-                borrowers = list(book['Borrower'].values)
-                self.assertEqual(len(borrowers), 207)
-                self.assertEqual(len({row[1] for row in borrowers[1:]}), 206)
+                self.assertEqual(book.sheetnames, ['Dashboard', 'Cakupan', 'Ringkasan', 'Lender KOL'])
+                lenders = list(book['Lender KOL'].values)
+                self.assertEqual(len(lenders), 207)
+                self.assertIn("'=bad()", [row[1] for row in lenders[1:]])
+                self.assertFalse(book['Dashboard']._tables)
+                self.assertTrue(all(not sheet._tables for sheet in book.worksheets))
+                self.assertTrue(all('Borrower' not in name and 'Pinjaman' not in name for name in book.sheetnames))
             finally:
                 book.close()
         finally:
@@ -462,7 +461,7 @@ class DesktopCoreTests(unittest.TestCase):
             result = main.export_dashboard(main.ExportRequest(path=str(destination), reporting_period='2026-10-01', platforms=['A, Inc']))
             self.assertEqual(result['loan_rows'], 1)
             book = load_workbook(destination, read_only=True)
-            try: self.assertEqual(list(book['Pinjaman'].values)[1][0], 'A, Inc')
+            try: self.assertEqual(list(book['Lender KOL'].values)[1][0], 'A, Inc')
             finally: book.close()
         finally: destination.unlink(missing_ok=True)
 
