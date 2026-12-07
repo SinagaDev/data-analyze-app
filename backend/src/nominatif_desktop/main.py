@@ -15,6 +15,7 @@ import socket
 import sys
 import threading
 import uuid
+import warnings
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
@@ -366,6 +367,7 @@ class ExportRequest(BaseModel):
     path: str = Field(min_length=1)
     reporting_period: date
     platforms: list[str] = Field(default_factory=list, max_length=1000)
+    matrix_platforms: list[str] | None = Field(default=None, max_length=1000)
 
 
 class ValidationWarning(BaseModel):
@@ -1459,7 +1461,7 @@ def borrower_loans(reporting_period: date, borrower_key: str, platforms_json: st
 def borrower_export_result(db, reporting_period: date, names: list[str]):
     return db.execute("""WITH borrower_platform AS (
         SELECT borrower_match_key AS match_key, platform_name, min(borrower_ref) AS borrower_ref,
-            min(borrower_name) AS borrower_name,
+            min(borrower_identity_no) AS borrower_identity_no, min(borrower_name) AS borrower_name,
             sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0) AS amount,
             count(*) AS loan_count, bool_or(quality_code IN (3,4,5)) AS has_bad_kol,
             count(DISTINCT quality_code) AS kol_count,
@@ -1468,7 +1470,8 @@ def borrower_export_result(db, reporting_period: date, names: list[str]):
             AND borrower_match_key IS NOT NULL
         GROUP BY borrower_match_key, platform_name
     ), borrower_summary AS (
-        SELECT match_key, min(borrower_ref) AS borrower_ref, min(borrower_name) AS borrower_name,
+        SELECT match_key, min(borrower_ref) AS borrower_ref, min(borrower_identity_no) AS borrower_identity_no,
+            min(borrower_name) AS borrower_name,
             sum(amount) AS total_amount, count(*) FILTER (WHERE coalesce(amount,0)>0) AS positive_platforms,
             bool_or(has_bad_kol) AS has_bad_kol, sum(kol_count) AS per_platform_kol_count,
             bool_or(kol_count>1) AS within_difference,
@@ -1480,7 +1483,7 @@ def borrower_export_result(db, reporting_period: date, names: list[str]):
         FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
             AND borrower_match_key IS NOT NULL
         GROUP BY borrower_match_key
-    ) SELECT b.borrower_ref, b.borrower_name, b.total_amount, b.positive_platforms, b.has_bad_kol,
+    ) SELECT b.borrower_ref, b.borrower_identity_no, b.borrower_name, b.total_amount, b.positive_platforms, b.has_bad_kol,
         b.within_difference, b.quality_platforms, k.code_count, b.platforms
     FROM borrower_summary b JOIN distinct_kols k USING(match_key)
     WHERE (b.positive_platforms>3 OR b.total_amount>100000000 OR b.has_bad_kol
@@ -1492,11 +1495,17 @@ def borrower_export_result(db, reporting_period: date, names: list[str]):
 @app.post("/api/v1/exports/dashboard")
 def export_dashboard(payload: ExportRequest):
     from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.chart import DoughnutChart, Reference
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+    from openpyxl.utils import get_column_letter
 
     if payload.reporting_period.day != 1:
         raise HTTPException(400, "Periode harus dimulai pada tanggal pertama bulan.")
     platforms_json = json.dumps(payload.platforms)
     names = selected_platforms(platforms_json)
+    matrix_names = selected_platforms(json.dumps(payload.matrix_platforms or []))
     destination = Path(payload.path).expanduser().resolve()
     if destination.suffix.lower() != ".xlsx" or not destination.parent.is_dir():
         raise HTTPException(400, "Pilih lokasi dan nama file XLSX yang valid.")
@@ -1511,6 +1520,62 @@ def export_dashboard(payload: ExportRequest):
     def append(sheet, values):
         sheet.append([safe(value) for value in values])
 
+    def filter_sheet(workbook, name, headers, header_row=1, preamble=None, table_name=None):
+        sheet = workbook.create_sheet(name)
+        sheet.freeze_panes = f"A{header_row + 1}"
+        preamble = preamble or []
+        for index, row in enumerate(preamble):
+            if index == 0 and row and str(row[0]).startswith("Dashboard2"):
+                title = WriteOnlyCell(workbook, value=row[0])
+                title.font = Font(bold=True, size=16, color="FFFFFF")
+                title.fill = PatternFill(fill_type="solid", fgColor="315C50")
+                sheet.append([title, *[None] * (len(row) - 1)])
+            else:
+                append(sheet, row)
+        header = []
+        for value in headers:
+            cell = WriteOnlyCell(workbook, value=value)
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill(fill_type="solid", fgColor="315C50")
+            header.append(cell)
+        entry = {"sheet": sheet, "headers": headers, "table_name": table_name or re.sub(r"\W", "", name),
+                 "header_row": header_row, "last_row": header_row}
+        for _ in range(max(0, header_row - 1 - len(preamble))):
+            sheet.append([])
+        sheet.append(header)
+        return entry
+
+    def append_filtered(entry, values):
+        append(entry["sheet"], values)
+        entry["last_row"] += 1
+
+    def write_header(sheet, workbook, headers):
+        cells = []
+        for value in headers:
+            cell = WriteOnlyCell(workbook, value=value)
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill(fill_type="solid", fgColor="315C50")
+            cells.append(cell)
+        sheet.append(cells)
+
+    def finalize_filters(entries):
+        for entry in entries:
+            sheet = entry["sheet"]
+            end = get_column_letter(len(entry["headers"]))
+            reference = f"A{entry['header_row']}:{end}{entry['last_row']}"
+            if entry["last_row"] > entry["header_row"]:
+                table = Table(displayName=entry["table_name"], ref=reference)
+                table._initialise_columns()
+                for column, heading in zip(table.tableColumns, entry["headers"]):
+                    column.name = heading
+                table.tableStyleInfo = TableStyleInfo(name="TableStyleMedium4", showFirstColumn=False,
+                    showLastColumn=False, showRowStripes=True, showColumnStripes=False)
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message="In write-only mode you must add table columns manually")
+                    sheet.add_table(table)
+            else:
+                sheet.auto_filter.ref = reference
+
     temporary = None
     try:
         with DB_LOCK, database_connection() as db:
@@ -1518,53 +1583,209 @@ def export_dashboard(payload: ExportRequest):
             if any(Path(row[0]).expanduser().resolve() == destination for row in sources):
                 raise HTTPException(400, "File sumber tidak boleh ditimpa oleh ekspor.")
             workbook = Workbook(write_only=True)
+            filter_entries = []
+            dashboard = workbook.create_sheet("Dashboard")
+            dashboard.sheet_view.showGridLines = False
+            for column, width in {"A": 28, "B": 30, "C": 32, "D": 24, "E": 24, "F": 24, "G": 24, "H": 24}.items():
+                dashboard.column_dimensions[column].width = width
+            dashboard_row = [1]
+            dashboard_tables = []
+
+            def dashboard_section(title):
+                cell = WriteOnlyCell(workbook, value=title)
+                cell.font = Font(bold=True, size=14, color="FFFFFF")
+                cell.fill = PatternFill(fill_type="solid", fgColor="315C50")
+                dashboard.append([cell])
+                dashboard_row[0] += 1
+
+            def dashboard_table(headers, table_name):
+                header_row = dashboard_row[0]
+                write_header(dashboard, workbook, headers)
+                entry = {"sheet": dashboard, "headers": headers, "table_name": table_name,
+                         "header_row": header_row, "last_row": header_row}
+                dashboard_tables.append(entry)
+                dashboard_row[0] += 1
+                return entry
+
+            def append_dashboard(entry, values):
+                append_filtered(entry, values)
+                dashboard_row[0] += 1
+
+            title = WriteOnlyCell(workbook, value="Dashboard")
+            title.font = Font(bold=True, size=20, color="FFFFFF")
+            title.fill = PatternFill(fill_type="solid", fgColor="9F1E22")
+            dashboard.append([title])
+            dashboard_row[0] += 1
+            month_names = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"]
+            dashboard.append(["Periode", f"{month_names[payload.reporting_period.month - 1]} {payload.reporting_period.year}", "Cakupan platform", ", ".join(names) if names else "Semua platform"])
+            dashboard_row[0] += 1
+            matrix_scope = (", ".join(matrix_names) if matrix_names else "Tidak ada platform dipilih") if payload.matrix_platforms is not None else "Semua platform"
+            dashboard.append(["Platform matriks", matrix_scope])
+            dashboard_row[0] += 1
+            dashboard.freeze_panes = "A6"
             scope = workbook.create_sheet("Cakupan")
             append(scope, ["Periode", payload.reporting_period.isoformat()])
             append(scope, ["Cakupan", ", ".join(names) if names else "Semua platform yang diimpor dalam periode ini"])
             append(scope, ["Definisi", "TWP90: DPD > 90 / outstanding valid; NPF: KOL 3–5 / outstanding KOL 1–5"])
-            append(scope, ["Identitas", "NIK ditampilkan dalam bentuk tersamarkan; hasil memerlukan pemeriksaan manusia"])
-            summary = workbook.create_sheet("Ringkasan")
+            append(scope, ["Identitas", "Sheet Dashboard menampilkan NIK sesuai tampilan Dashboard; sheet rincian memakai referensi tersamarkan"])
             summary_columns = ["platform_name", "loan_rows", "outstanding_amount", "twp90_amount", "twp90_percent", "npf_gross_amount", "npf_valid_outstanding", "npf_gross_percent", "missing_dpd_rows", "missing_kol_rows", "missing_amount_rows", "negative_amount_rows"]
-            append(summary, summary_columns)
-            for item in dashboard_summary(payload.reporting_period, platforms_json)["platforms"]:
-                append(summary, [item.get(key) for key in summary_columns])
-            lenders = workbook.create_sheet("Lender KOL")
-            lender_header = ["Platform", "Lender", "Kunci", "Outstanding lender", "Outstanding platform", "Porsi persen", "KOL", "Outstanding KOL", "Porsi KOL persen", "Pinjaman", "Borrower"]
-            append(lenders, lender_header)
+            dashboard_result = dashboard_summary(payload.reporting_period, "")
+            summary_items = [item for item in dashboard_result["platforms"] if not names or item["platform_name"] in names]
+            matrix_items = [item for item in dashboard_result["platforms"]
+                            if payload.matrix_platforms is None or item["platform_name"] in matrix_names]
+            summary_entry = filter_sheet(workbook, "Ringkasan", summary_columns, table_name="RingkasanPlatform")
+            filter_entries.append(summary_entry)
+            for item in summary_items:
+                append_filtered(summary_entry, [item.get(key) for key in summary_columns])
+
+            matrix_total = sum(item["outstanding_amount"] or 0 for item in matrix_items)
+            matrix_twp90 = sum(item["twp90_amount"] or 0 for item in matrix_items)
+            matrix_npf_gross = sum(item["npf_gross_amount"] or 0 for item in matrix_items)
+            matrix_npf_valid = sum(item["npf_valid_outstanding"] or 0 for item in matrix_items)
+            scope_json = json.dumps(sorted(set(names)), ensure_ascii=False, separators=(",", ":"))
+            latest_analysis = db.execute("""SELECT status, started_at, completed_at FROM analysis_runs
+                WHERE reporting_period=? AND platforms_json=? ORDER BY started_at DESC LIMIT 1""",
+                [payload.reporting_period, scope_json]).fetchone()
+            if not latest_analysis:
+                loading = "—"
+            elif latest_analysis[0] == "running":
+                loading = "Sedang berjalan"
+            elif latest_analysis[0] != "completed" or not latest_analysis[1] or not latest_analysis[2]:
+                loading = "—"
+            else:
+                loading = f"{max(0, (latest_analysis[2] - latest_analysis[1]).total_seconds()) / 60:.1f}m"
+
+            dashboard_section("Ringkasan Analisis")
+            kpi_headers = ["Indikator", "Nilai", "Outstanding (Rp)", "Keterangan"]
+            kpi_entry = dashboard_table(kpi_headers, "DashboardKPI")
+            for row in (
+                ["Total Portfolio", matrix_total, matrix_total, "Total outstanding pada platform yang dipilih"],
+                ["TWP 90", f"{matrix_twp90 * 100 / matrix_total:.2f}%" if matrix_total else "—", matrix_twp90, "DPD >90 hari ÷ total outstanding platform terpilih"],
+                ["NPF Gross", f"{matrix_npf_gross * 100 / matrix_npf_valid:.2f}%" if matrix_npf_valid else "—", matrix_npf_gross, "KOL 3–5 ÷ KOL 1–5 valid pada platform terpilih"],
+                ["Total Proses Loading", loading, None, "Durasi analisis pada periode terpilih"],
+            ):
+                append_dashboard(kpi_entry, row)
+            dashboard_row[0] += 1
+
+            dashboard_section("Matriks Komparasi Head-to-Head (TWP vs NPF)")
+            matrix_headers = ["Tingkat Kualitas", "Kriteria Hari", "TWP Outstanding (Rp)", "TWP Rasio (%)", "Kolektibilitas & Hari", "NPF Outstanding (Rp)", "NPF Rasio (%)"]
+            matrix_entry = dashboard_table(matrix_headers, "DashboardMatriks")
+            grade_rows = [
+                ("1. Lancar", "0", "Tepat Waktu (0 Hari)", "Kol 1 (Lancar) (Tepat Waktu (0 Hari))"),
+                ("2. Dalam Perhatian Khusus (DPK)", "1–30", "1–30 Hari Kalender", "Kol 2 (Dalam Perhatian Khusus) (1–90 Hari Kalender)"),
+                ("3. Kurang Lancar", "31–60", "31–60 Hari Kalender", "Kol 3 (Kurang Lancar) (91–120 Hari Kalender)"),
+                ("4. Diragukan", "61–90", "61–90 Hari Kalender", "Kol 4 (Diragukan) (121–180 Hari Kalender)"),
+                ("5. Macet", ">90", "Di atas 90 Hari Kalender", "Kol 5 (Macet) (Di atas 180 Hari Kalender)"),
+            ]
+            dpd_totals: dict[str, float] = {}
+            quality_totals: dict[str, float] = {}
+            for item in matrix_items:
+                for row in item["dpd_buckets"]:
+                    dpd_totals[row["bucket"]] = dpd_totals.get(row["bucket"], 0) + row["outstanding_amount"]
+                for row in item["quality_codes"]:
+                    quality_totals[row["label"]] = quality_totals.get(row["label"], 0) + row["outstanding_amount"]
+            for index, (grade, bucket, twp_criteria, npf_criteria) in enumerate(grade_rows):
+                twp_amount = dpd_totals.get(bucket, 0)
+                kol_amount = quality_totals.get(str(index + 1), 0)
+                append_dashboard(matrix_entry, [grade, twp_criteria, twp_amount,
+                    f"{twp_amount * 100 / matrix_total:.2f}%" if matrix_total else "—", npf_criteria, kol_amount,
+                    f"{kol_amount * 100 / matrix_npf_valid:.2f}%" if matrix_npf_valid else "—"])
+            matrix_label = (", ".join(matrix_names) if matrix_names else "Tidak ada platform dipilih") if payload.matrix_platforms is not None else "Semua platform"
+            append_dashboard(matrix_entry, [matrix_label,
+                "Semua kategori DPD", matrix_total, "100.00%" if matrix_total else "—",
+                "KOL 1 s.d. Kol 5 valid", matrix_npf_valid, "100.00%" if matrix_npf_valid else "—"])
+            dashboard_row[0] += 1
+
+            dashboard_section("Persentase Pendanaan Tiap Lender")
+            dashboard_row[0] += 1
+            lender_result = lender_kol_distribution(payload.reporting_period, platforms_json)
+            lender_dashboard_items = lender_result["display_items"]
+            chart_specs = []
+            for platform_index, item in enumerate(summary_items, 1):
+                platform_name = item["platform_name"]
+                platform_lenders = sorted((lender for lender in lender_dashboard_items if lender["platform_name"] == platform_name),
+                    key=lambda lender: lender["outstanding_amount"], reverse=True)
+                if not platform_lenders:
+                    continue
+                platform_total = item["outstanding_amount"] or 0
+                dashboard_section(f"{platform_name} · Total outstanding platform Rp {platform_total:,.0f}")
+                share_entry = dashboard_table(["Lender", "Porsi platform (%)"], f"DashboardPorsiLender{platform_index}")
+                for lender in platform_lenders:
+                    share = (lender["outstanding_amount"] * 100 / platform_total) if platform_total else 0
+                    append_dashboard(share_entry, [lender["lender_name"], share])
+                chart_specs.append((share_entry, platform_name))
+                reserve_until = share_entry["header_row"] + 17
+                while dashboard_row[0] <= reserve_until:
+                    dashboard.append([])
+                    dashboard_row[0] += 1
+
+                lender_kol_headers = ["Lender", "Outstanding", "Porsi platform", "KOL", "Porsi borrower KOL", "Jumlah borrower", "Porsi outstanding KOL", "Jumlah pinjaman"]
+                lender_kol_entry = dashboard_table(lender_kol_headers, f"DashboardLenderKOL{platform_index}")
+                for lender in platform_lenders:
+                    for quality in lender["quality_codes"]:
+                        borrower_percent = (quality["borrower_count"] * 100 / lender["borrower_count"]
+                                            if lender["borrower_count"] else None)
+                        append_dashboard(lender_kol_entry, [lender["lender_name"], lender["outstanding_amount"],
+                            lender["lender_share_percent"], f"Kol {quality['code']}" if quality["code"] is not None else "Tidak diketahui",
+                            borrower_percent, quality["borrower_count"], quality["outstanding_share_percent"], quality["loan_count"]])
+                dashboard_row[0] += 1
+
+            borrower_dashboard_headers = ["Borrower", "NIK KTP", "Total outstanding", "Platform dan KOL", "Kriteria terpenuhi"]
+            dashboard_section("Borrower dengan exposure dan KOL terpilih")
+            dashboard.append(["Borrower yang memenuhi minimal satu kriteria · identitas ditampilkan seperti pada menu Dashboard"])
+            dashboard_row[0] += 1
+            dashboard_borrower_entry = dashboard_table(borrower_dashboard_headers, "DashboardBorrower")
+            dashboard_entry = dashboard_borrower_entry
+
+            lenders_header = ["Platform", "Lender", "Kunci", "Outstanding lender", "Outstanding platform", "Porsi persen", "KOL", "Outstanding KOL", "Porsi KOL persen", "Pinjaman", "Borrower"]
+            lender_entry = filter_sheet(workbook, "Lender KOL", lenders_header)
+            filter_entries.append(lender_entry)
             lender_rows, lender_part = 0, 1
-            for lender in lender_kol_distribution(payload.reporting_period, platforms_json)["items"]:
+            for lender in lender_result["items"]:
                 for quality in lender["quality_codes"]:
                     if lender_rows and lender_rows % 1_048_575 == 0:
                         lender_part += 1
-                        lenders = workbook.create_sheet(f"Lender KOL {lender_part}")
-                        append(lenders, lender_header)
-                    append(lenders, [lender["platform_name"], lender["lender_name"], lender["lender_key_type"], lender["outstanding_amount"], lender["platform_outstanding"], lender["lender_share_percent"], quality["code"], quality["outstanding_amount"], quality["outstanding_share_percent"], quality["loan_count"], lender["borrower_count"]])
+                        lender_entry = filter_sheet(workbook, f"Lender KOL {lender_part}", lenders_header)
+                        filter_entries.append(lender_entry)
+                    append_filtered(lender_entry, [lender["platform_name"], lender["lender_name"], lender["lender_key_type"], lender["outstanding_amount"], lender["platform_outstanding"], lender["lender_share_percent"], quality["code"], quality["outstanding_amount"], quality["outstanding_share_percent"], quality["loan_count"], lender["borrower_count"]])
                     lender_rows += 1
-            borrower_sheet = workbook.create_sheet("Borrower")
             borrower_header = ["Identitas tersamarkan", "Nama", "Outstanding", "Jumlah platform positif", ">3 platform", ">100 juta", "KOL 3–5", "KOL berbeda", "Dalam platform", "Lintas platform", "Platform dan KOL"]
-            append(borrower_sheet, borrower_header)
+            borrower_entry = filter_sheet(workbook, "Borrower", borrower_header, table_name="BorrowerRinci")
+            filter_entries.append(borrower_entry)
             borrower_rows, borrower_part = 0, 1
             borrower_cursor = borrower_export_result(db, payload.reporting_period, names)
             while batch := borrower_cursor.fetchmany(2000):
-                for borrower_ref, borrower_name, amount, platform_count, has_bad_kol, within_difference, quality_platforms, code_count, platform_rows in batch:
+                for borrower_ref, borrower_identity, borrower_name, amount, platform_count, has_bad_kol, within_difference, quality_platforms, code_count, platform_rows in batch:
                     if borrower_rows and borrower_rows % 1_048_575 == 0:
                         borrower_part += 1
-                        borrower_sheet = workbook.create_sheet(f"Borrower {borrower_part}")
-                        append(borrower_sheet, borrower_header)
+                        borrower_entry = filter_sheet(workbook, f"Borrower {borrower_part}", borrower_header)
+                        filter_entries.append(borrower_entry)
                     quality_sets = [set(platform["quality_codes"] or []) for platform in platform_rows]
                     across_difference = any(a != b for i, left in enumerate(quality_sets)
                                             for right in quality_sets[i + 1:] if left and right
                                             for a in left for b in right)
                     quality_difference = bool(within_difference) or across_difference
-                    append(borrower_sheet, [borrower_ref, borrower_name, amount, platform_count,
+                    platform_text = "; ".join(f'{platform["platform_name"]} ({",".join(map(str, platform["quality_codes"] or []))})'
+                                                for platform in platform_rows)
+                    flags = []
+                    if platform_count > 3: flags.append(">3 platform")
+                    if (amount or 0) > 100000000: flags.append(">Rp100 jt")
+                    if has_bad_kol: flags.append("KOL 3–5")
+                    if quality_difference: flags.append("KOL berbeda")
+                    if within_difference: flags.append("Berbeda dalam platform")
+                    if across_difference: flags.append("Berbeda lintas platform")
+                    identity_display = str(borrower_identity) if borrower_identity and re.fullmatch(r"[0-9]{16}", str(borrower_identity)) else "Tidak tersedia"
+                    append_dashboard(dashboard_entry, [borrower_name or "Nama tidak tersedia", identity_display,
+                        amount, platform_text, ", ".join(flags)])
+                    append_filtered(borrower_entry, [borrower_ref, borrower_name, amount, platform_count,
                         platform_count > 3, (amount or 0) > 100000000, bool(has_bad_kol), quality_difference,
                         bool(within_difference), across_difference,
                         '; '.join(f'{platform["platform_name"]}: {",".join(map(str, platform["quality_codes"] or []))}'
                                   for platform in platform_rows)])
                     borrower_rows += 1
-            evidence = workbook.create_sheet("Pinjaman")
             headers = ["Platform", "Lender", "Borrower", "Identitas tersamarkan", "ID pinjaman", "Kontrak", "Credit grade", "DPD", "Outstanding", "KOL", "File sumber", "Baris sumber", "Periode"]
-            append(evidence, headers)
+            evidence_entry = filter_sheet(workbook, "Pinjaman", headers)
+            filter_entries.append(evidence_entry)
             cursor = db.execute("""SELECT platform_name, lender_name, borrower_name, borrower_ref, loan_id, contract_no,
                 credit_grade, days_past_due, outstanding_amount, quality_code, source_file, source_row_no, reporting_period
                 FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
@@ -1574,10 +1795,26 @@ def export_dashboard(payload: ExportRequest):
                 for row in batch:
                     if evidence_rows and evidence_rows % 1_048_575 == 0:
                         part += 1
-                        evidence = workbook.create_sheet(f"Pinjaman {part}")
-                        append(evidence, headers)
-                    append(evidence, row)
+                        evidence_entry = filter_sheet(workbook, f"Pinjaman {part}", headers)
+                        filter_entries.append(evidence_entry)
+                    append_filtered(evidence_entry, row)
                     evidence_rows += 1
+            finalize_filters(filter_entries)
+            finalize_filters(dashboard_tables)
+            for entry, platform_name in chart_specs:
+                if entry["last_row"] <= entry["header_row"]:
+                    continue
+                chart = DoughnutChart()
+                chart.title = platform_name
+                chart.style = 10
+                chart.holeSize = 58
+                chart.height = 8
+                chart.width = 13
+                chart.add_data(Reference(dashboard, min_col=2, min_row=entry["header_row"],
+                    max_row=entry["last_row"]), titles_from_data=True)
+                chart.set_categories(Reference(dashboard, min_col=1, min_row=entry["header_row"] + 1,
+                    max_row=entry["last_row"]))
+                dashboard.add_chart(chart, f"D{entry['header_row']}")
             with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".xlsx", delete=False) as temp:
                 temporary = Path(temp.name)
             workbook.save(temporary)
