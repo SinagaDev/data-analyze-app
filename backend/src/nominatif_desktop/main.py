@@ -375,6 +375,7 @@ class ValidationItem(BaseModel):
     valid: bool
     source_rows: int = Field(ge=0)
     accepted_rows: int = Field(ge=0)
+    skipped_rows: int = Field(default=0, ge=0)
     warning_count: int = Field(ge=0)
     warnings: list[ValidationWarning] = Field(default_factory=list, max_length=50)
     errors: list[str] = Field(default_factory=list, max_length=10)
@@ -733,7 +734,7 @@ def imports_review(payload: ReviewRequest):
     reviewed = []
     for path_text in payload.paths:
         item = safe_candidate(path_text)
-        result = {**item, "valid": False, "source_rows": 0, "accepted_rows": 0, "warning_count": 0, "warnings": [], "errors": []}
+        result = {**item, "valid": False, "source_rows": 0, "accepted_rows": 0, "skipped_rows": 0, "warning_count": 0, "warnings": [], "errors": []}
         def warn(row, field, reason):
             result['warning_count'] += 1
             if len(result['warnings']) < 50:
@@ -765,9 +766,16 @@ def imports_review(payload: ReviewRequest):
                         identity_index = mapping.get("borrower_identity_no")
                         identity_value = values[identity_index] if identity_index is not None and identity_index < len(values) else None
                         if isinstance(identity_value, (int, float)):
-                            warn(row_no, "borrower_identity_no", "Identitas berupa angka; nol awal mungkin sudah hilang di workbook")
-                        elif identity_value not in (None, "") and not borrower_identity_hash(str(identity_value), None)[0]:
-                            warn(row_no, "borrower_identity_no", "Identitas tidak valid dan tidak dapat dicocokkan lintas platform")
+                            result["accepted_rows"] -= 1
+                            result["skipped_rows"] += 1
+                            warn(row_no, "borrower_identity_no", "Baris dilewati: identitas berupa angka; nol awal mungkin sudah hilang di workbook")
+                        elif identity_value not in (None, "") and not borrower_identity_hash(
+                            str(identity_value),
+                            str(values[mapping["borrower_birth_date"]]) if mapping.get("borrower_birth_date") is not None and mapping["borrower_birth_date"] < len(values) and values[mapping["borrower_birth_date"]] not in (None, "") else None,
+                        )[0]:
+                            result["accepted_rows"] -= 1
+                            result["skipped_rows"] += 1
+                            warn(row_no, "borrower_identity_no", "Baris dilewati: identitas tidak valid dan tidak dapat dicocokkan lintas platform")
                     if not result["source_rows"]:
                         result["errors"].append("Tidak ada baris data setelah header.")
                 result["valid"] = not result["errors"]
@@ -794,7 +802,7 @@ def export_validation_report(payload: ValidationReportRequest):
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8-sig', newline='', dir=destination.parent, suffix='.csv', delete=False) as temp:
                 temporary = Path(temp.name)
                 writer = csv.writer(temp)
-                writer.writerow(['File', 'Platform', 'Periode', 'Status', 'Baris sumber', 'Baris diterima', 'Jumlah peringatan', 'Baris peringatan', 'Field', 'Peringatan', 'Error'])
+                writer.writerow(['File', 'Platform', 'Periode', 'Status', 'Baris sumber', 'Baris diterima', 'Baris dilewati', 'Jumlah peringatan', 'Baris peringatan', 'Field', 'Peringatan', 'Error'])
 
                 def safe(value):
                     text = '' if value is None else str(value)
@@ -815,7 +823,7 @@ def export_validation_report(payload: ValidationReportRequest):
                         writer.writerow([safe(value) for value in (
                             item.file_name, item.platform_name, item.reporting_period,
                             'Valid' if item.valid else 'Perlu diperbaiki', item.source_rows,
-                            item.accepted_rows, item.warning_count, row_no, field, reason, error,
+                            item.accepted_rows, item.skipped_rows, item.warning_count, row_no, field, reason, error,
                         )])
             os.replace(temporary, destination)
             temporary = None
@@ -1097,13 +1105,15 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                                 if not any(str(value).strip() for value in values if value is not None):
                                     continue
                                 source_rows += 1
-                                count += 1
                                 def val(key: str):
                                     index = mapping.get(key)
                                     return str(values[index]).strip() if index is not None and index < len(values) and values[index] not in (None, "") else None
                                 def raw(key: str):
                                     index = mapping.get(key)
                                     return values[index] if index is not None and index < len(values) else None
+                                identity_value = val("borrower_identity_no")
+                                if identity_value and not borrower_identity_hash(identity_value, val("borrower_birth_date"))[0]:
+                                    continue
                                 amount = parse_amount(raw("outstanding_amount"), meta.format.number_locale)
                                 dpd = parse_dpd(raw("days_past_due"), meta.format.number_locale)
                                 kol = parse_kol(raw("quality_code"), meta.format.number_locale)
@@ -1119,6 +1129,7 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                                     for field, column in mapping.items()
                                 }
                                 write_source_row(row_no, source_values, canonical_values)
+                                count += 1
                         if count:
                             db.execute(f"COPY loans FROM ? (FORMAT CSV, AUTO_DETECT false, HEADER false, ESCAPE '\"', NULL '{null_marker}')", [str(staged_path)])
                             db.execute("COPY loan_source_values FROM ? (FORMAT CSV, AUTO_DETECT false, HEADER false, ESCAPE '\"')", [str(values_path)])

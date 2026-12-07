@@ -10,7 +10,7 @@
   let serviceError = ''
   let candidates: Candidate[] = []
   let reviewOpen = false
-  let reviewRows: { path: string; file_name: string; sheet_name?: string | null; header_row?: number; mapping?: { field: string; column: string; index: number }[]; unmapped_columns?: string[]; valid: boolean; source_rows: number; accepted_rows: number; warning_count: number; warnings: { row: number; field: string; reason: string }[]; errors: string[] }[] = []
+  let reviewRows: { path: string; file_name: string; sheet_name?: string | null; header_row?: number; mapping?: { field: string; column: string; index: number }[]; unmapped_columns?: string[]; valid: boolean; source_rows: number; accepted_rows: number; skipped_rows: number; warning_count: number; warnings: { row: number; field: string; reason: string }[]; errors: string[] }[] = []
   let busy = false
   let importJobId: string | null = null
   let importProgress = ''
@@ -251,7 +251,7 @@
     }
   }
 
-  let view: 'dashboard' | 'loans' | 'submissions' | 'settings' = 'dashboard'
+  let view: 'upload' | 'dashboard' | 'loans' | 'submissions' | 'settings' = 'upload'
   type Loan = { platform_name: string; lender_name: string | null; borrower_name: string | null; borrower_ref: string | null; loan_id: string | null; outstanding_amount: string | null; quality_code: number | null; days_past_due: number | null; source_file: string; source_row_no: number; submission_id: string; contract_no: string | null; credit_grade: string | null }
   type Submission = { submission_id: string; platform_name: string; reporting_period: string; file_name: string; accepted_rows: number; created_at: string; status: string; replaces_submission_id: string | null }
   let loans: Loan[] = []
@@ -402,7 +402,8 @@
       statusMessage = result.message
       reviewRows = result.items
       const invalid = result.items.filter(item => !item.valid)
-      serviceError = invalid.map(item => `${item.file_name}: ${item.errors.join(', ')}`).join(' · ')
+      serviceError = ''
+      statusMessage = invalid.length ? `${invalid.length} file tidak dapat diimpor dan dilewati; file lain tetap bisa dilanjutkan.` : result.message
       selected = new Set(result.items.filter(item => item.valid).map(item => item.path))
       reviewOpen = result.items.length > 0
     } catch (error) {
@@ -425,6 +426,7 @@
           valid: row.valid,
           source_rows: row.source_rows,
           accepted_rows: row.accepted_rows,
+          skipped_rows: row.skipped_rows,
           warning_count: row.warning_count,
           warnings: row.warnings,
           errors: row.errors,
@@ -464,12 +466,12 @@
         await new Promise(resolve => setTimeout(resolve, 500))
       }
       if (result.committed) hasSessionData = true
-      statusMessage = `${result.committed} file tersimpan · ${result.failed} gagal · ${result.cancelled} dibatalkan. ${result.items.filter(item => item.status === 'committed').map(item => `${item.file_name}: ${item.rows} baris`).join(' · ')}`
+      statusMessage = `${result.committed} file tersimpan · ${result.failed} file dilewati · ${result.cancelled} dibatalkan. ${result.items.filter(item => item.status === 'committed').map(item => `${item.file_name}: ${item.rows} baris`).join(' · ')}`
       const committedPaths = new Set(files.filter((_, index) => result.items[index]?.status === 'committed').map(item => item.path))
       candidates = candidates.filter(item => !committedPaths.has(item.path))
       selected = new Set(candidates.filter(item => item.status === 'ready').map(item => item.path))
       reviewOpen = false
-      if (result.failed) serviceError = result.items.filter(item => item.status === 'failed').map(item => `${item.file_name}: ${item.message}`).join(' · ')
+      if (result.failed) statusMessage += ` File yang gagal dilewati: ${result.items.filter(item => item.status === 'failed').map(item => `${item.file_name} (${item.message})`).join(' · ')}`
       await refreshDashboard()
     } catch (error) {
       serviceError = error instanceof Error ? error.message : 'Impor gagal.'
@@ -489,6 +491,7 @@
   <aside class="rail">
     <div class="brand-mark">NA</div>
     <div class="rail-label">WORKSPACE</div>
+    <button class:active={view === "upload"} class="nav" onclick={() => setView("upload")}>↥ <span>Impor data</span></button>
     <button class:active={view === "dashboard"} class="nav" onclick={() => setView("dashboard")}>◫ <span>Dashboard</span></button>
     <button class:active={view === "loans"} class="nav" onclick={() => setView("loans")}>▤ <span>Data pinjaman</span></button>
     <button class:active={view === "submissions"} class="nav" onclick={() => setView("submissions")}>▧ <span>Submission</span></button>
@@ -497,16 +500,22 @@
   </aside>
 
   <main>
-    <header><div><div class="eyebrow">NOMINATIF ANALYST / DESKTOP</div><h1>{view === "dashboard" ? "Dashboard" : view === "loans" ? "Data pinjaman" : view === "submissions" ? "Submission" : "Pengaturan"}</h1></div><div class="period">Sesi analisis lokal <span>·</span> Data dibersihkan saat aplikasi dibuka kembali</div></header>
+    <header><div><div class="eyebrow">NOMINATIF ANALYST / DESKTOP</div><h1>{view === "upload" ? "Impor data" : view === "dashboard" ? "Dashboard" : view === "loans" ? "Data pinjaman" : view === "submissions" ? "Submission" : "Pengaturan"}</h1></div><div class="period">Sesi analisis lokal <span>·</span> Data dibersihkan saat aplikasi dibuka kembali</div></header>
     {#if serviceError}<div class="alert">{serviceError}</div>{/if}
     {#if statusMessage}<div class="notice">{statusMessage}</div>{/if}
     {#if importJobId}<div class="notice">{importProgress || 'Menyiapkan impor…'} <button class="secondary" onclick={cancelImport} disabled={cancelRequested}>{cancelRequested ? 'Membatalkan…' : 'Batalkan impor'}</button></div>{/if}
 
-    {#if view === "dashboard"}
-    <section class="intro"><div><div class="eyebrow">SESI BARU</div><h2>Mulai dengan file laporan</h2><p>Pilih beberapa file nominatif sekaligus atau periksa satu folder beserta subfoldernya. File sumber tidak diubah.</p></div><div class="actions"><button class="secondary" onclick={() => discover('files')} disabled={busy}>Pilih file</button><button class="primary" onclick={() => discover('folder')} disabled={busy}>{busy ? 'Memindai…' : 'Pilih folder'}</button></div></section>
-
-    <section class="dashboard-scope"><label for="sharepoint-url">URL folder SharePoint / OneDrive publik (Anyone)</label><div class="actions"><input id="sharepoint-url" type="url" bind:value={sharepointUrl} placeholder="https://…sharepoint.com/…" /><button class="primary" onclick={discoverSharePoint} disabled={busy || !sharepointUrl.trim()}>Ambil file</button></div></section>
-
+    {#if view === "upload"}
+    <section class="upload-welcome"><div><div class="eyebrow">MULAI DI SINI</div><h2>Tambahkan data nominatif</h2><p>Pilih file, folder beserta subfoldernya, atau tautan folder publik SharePoint. Data diproses lokal di perangkat ini.</p></div><div class="actions"><button class="secondary" onclick={() => discover('files')} disabled={busy}>Pilih file</button><button class="primary" onclick={() => discover('folder')} disabled={busy}>{busy ? 'Memindai…' : 'Pilih folder'}</button></div></section>
+    <section class="sharepoint-entry"><label for="sharepoint-url">Tautan folder SharePoint / OneDrive</label><div class="actions"><input id="sharepoint-url" type="url" bind:value={sharepointUrl} placeholder="Tempel tautan Anyone di sini" /><button class="primary" onclick={discoverSharePoint} disabled={busy || !sharepointUrl.trim()}>{busy ? 'Mengambil…' : 'Ambil file'}</button></div><small>Gunakan tautan folder publik Anyone HTTPS</small></section>
+    {#if candidates.length}
+      <section class="card"><div class="card-head"><div><h3>Tinjau file yang ditemukan</h3><p>Pilih file untuk melanjutkan. Platform dan periode diperiksa sebelum data disimpan.</p></div><button class="primary" onclick={prepareImport} disabled={busy || selected.size === 0}>{busy ? 'Memproses…' : `Tinjau ${selected.size} file`}</button></div>
+        <div class="table-wrap"><table><thead><tr><th></th><th>File</th><th>Sheet</th><th>Header / pemetaan</th><th>Bagian yang diganti</th><th>Perkiraan platform</th><th>Periode</th><th>Ukuran</th><th>Status</th></tr></thead><tbody>
+          {#each candidates as item (item.path)}<tr><td><input type="checkbox" checked={selected.has(item.path)} disabled={item.status !== 'ready'} onchange={() => toggle(item.path)} aria-label={`Pilih ${item.file_name}`} /></td><td><strong>{item.file_name}</strong><small>{item.relative_path}</small></td><td>{#if item.sheets?.length}<select class="meta-input" bind:value={item.selected_sheet} onchange={() => { item.header_row = undefined; item.column_mapping = undefined }} aria-label={`Sheet ${item.file_name}`}><option value="">Otomatis</option>{#each item.sheets as sheet}<option value={sheet}>{sheet}</option>{/each}</select>{:else}—{/if}</td><td><button class="secondary" onclick={() => openMapping(item)} disabled={busy || item.status !== "ready"}>{item.header_row ? `Header ${item.header_row}` : "Otomatis / atur"}</button></td><td><select class="meta-input" bind:value={item.replaces_submission_id} onchange={() => chooseReplacement(item)} aria-label={`Bagian yang diganti ${item.file_name}`}><option value="">Bagian baru</option>{#each submissions.filter(sub => sub.status === "committed") as sub}<option value={sub.submission_id}>{sub.file_name} · {sub.platform_name} · {sub.reporting_period.slice(0,7)}</option>{/each}</select></td><td><input class="meta-input" bind:value={item.platform_name} placeholder={item.platform_hint ?? 'Pilih platform'} aria-label={`Platform ${item.file_name}`} /></td><td><input class="meta-input month" type="month" bind:value={item.reporting_period} aria-label={`Periode ${item.file_name}`} /></td><td>{(item.size_bytes / 1024 / 1024).toFixed(1)} MB</td><td><span class:good={item.status === 'ready'} class="pill">{item.message ?? item.status}</span></td></tr>{/each}
+        </tbody></table></div>
+      </section>
+    {:else}<section class="upload-options"><article><span>01</span><h3>File nominatif</h3><p>Pilih satu atau beberapa CSV/XLSX</p><button class="secondary" onclick={() => discover('files')} disabled={busy}>Jelajahi file</button></article><article><span>02</span><h3>Folder laporan</h3><p>Pindai folder dan subfolder</p><button class="secondary" onclick={() => discover('folder')} disabled={busy}>Pilih folder</button></article><article><span>03</span><h3>SharePoint</h3><p>Masukkan tautan folder Anyone HTTPS</p></article></section>{/if}
+    {:else if view === "dashboard"}
     <section class="dashboard-scope"><div><span class="eyebrow">PERIODE LAPORAN</span><label class="month-label"><input type="month" bind:value={dashboardMonth} onchange={changeDashboardMonth} /> <span>· tiap bulan dihitung terpisah</span></label><small>{latestRun?.status === 'stale' ? 'Hasil lama kedaluwarsa; jalankan analisis kembali.' : latestRun?.completed_at ? `Analisis terakhir untuk cakupan terpilih: ${new Date(latestRun.completed_at).toLocaleString('id-ID')}` : 'Belum ada analisis untuk cakupan terpilih'}</small>{#if latestRun}<button class="secondary" onclick={showAnalysisDetail}>Lihat input</button>{/if}</div><div class="actions"><button class="secondary" onclick={startAnalysis} disabled={busy || !serviceReady}>Jalankan analisis</button><button class="secondary" onclick={() => exportDashboard('xlsx')} disabled={busy || !serviceReady}>Ekspor XLSX</button><button class="secondary" onclick={() => exportDashboard('csv')} disabled={busy || !serviceReady}>Ekspor pinjaman CSV</button></div></section>
     <section class="analysis-section"><div class="section-heading"><div><h2>Platform dalam tampilan dan ekspor</h2><p>Tanpa pilihan, semua platform ditampilkan. Pilih satu atau beberapa platform untuk membatasi hasil empat skenario.</p></div><button class="secondary" onclick={() => { selectedPlatforms = []; borrowerOffset = 0; refreshDashboard() }}>Pilih semua</button></div><div class="borrower-filters"><select multiple bind:value={selectedPlatforms} onchange={() => { borrowerOffset = 0; refreshDashboard() }} aria-label="Pilih platform">{#each availablePlatforms as platform}<option value={platform}>{platform}</option>{/each}</select></div></section>
     {#if dashboard?.platforms.length}
@@ -530,15 +539,6 @@
       <div class="pagination"><span>Menampilkan {borrowerTotal ? borrowerOffset + 1 : 0}–{Math.min(borrowerOffset + 50, borrowerTotal)} dari {borrowerTotal.toLocaleString('id-ID')}</span><div><button class="secondary" onclick={() => moveBorrowerPage(-1)} disabled={borrowerOffset === 0}>Sebelumnya</button><button class="secondary" onclick={() => moveBorrowerPage(1)} disabled={borrowerOffset + 50 >= borrowerTotal}>Berikutnya</button></div></div>
     </section>
 
-    {#if candidates.length}
-      <section class="card"><div class="card-head"><div><h3>Tinjau file yang ditemukan</h3><p>Pilih file untuk melanjutkan. Platform dan periode harus diperiksa sebelum data disimpan.</p></div><button class="primary" onclick={prepareImport} disabled={busy || selected.size === 0}>{busy ? 'Memproses…' : `Tinjau ${selected.size} file`}</button></div>
-        <div class="table-wrap"><table><thead><tr><th></th><th>File</th><th>Sheet</th><th>Header / pemetaan</th><th>Bagian yang diganti</th><th>Perkiraan platform</th><th>Periode</th><th>Ukuran</th><th>Status</th></tr></thead><tbody>
-          {#each candidates as item (item.path)}<tr><td><input type="checkbox" checked={selected.has(item.path)} disabled={item.status !== 'ready'} onchange={() => toggle(item.path)} aria-label={`Pilih ${item.file_name}`} /></td><td><strong>{item.file_name}</strong><small>{item.relative_path}</small></td><td>{#if item.sheets?.length}<select class="meta-input" bind:value={item.selected_sheet} onchange={() => { item.header_row = undefined; item.column_mapping = undefined }} aria-label={`Sheet ${item.file_name}`}><option value="">Otomatis</option>{#each item.sheets as sheet}<option value={sheet}>{sheet}</option>{/each}</select>{:else}—{/if}</td><td><button class="secondary" onclick={() => openMapping(item)} disabled={busy || item.status !== "ready"}>{item.header_row ? `Header ${item.header_row}` : "Otomatis / atur"}</button></td><td><select class="meta-input" bind:value={item.replaces_submission_id} onchange={() => chooseReplacement(item)} aria-label={`Bagian diganti ${item.file_name}`}><option value="">Bagian baru</option>{#each submissions.filter(sub => sub.status === "committed") as sub}<option value={sub.submission_id}>{sub.file_name} · {sub.platform_name} · {sub.reporting_period.slice(0,7)}</option>{/each}</select></td><td><input class="meta-input" bind:value={item.platform_name} placeholder={item.platform_hint ?? 'Pilih platform'} aria-label={`Platform ${item.file_name}`} /></td><td><input class="meta-input month" type="month" bind:value={item.reporting_period} aria-label={`Periode ${item.file_name}`} /></td><td>{(item.size_bytes / 1024 / 1024).toFixed(1)} MB</td><td><span class:good={item.status === 'ready'} class="pill">{item.message ?? item.status}</span></td></tr>{/each}
-        </tbody></table></div>
-      </section>
-    {:else if !dashboard?.platforms.length}
-      <section class="empty"><div class="empty-icon">↥</div><h3>Belum ada data di sesi ini</h3><p>Data tetap berada di perangkat. Ekspor hasil sebelum menutup aplikasi jika ingin menyimpannya.</p><button class="primary" onclick={() => discover('files')} disabled={busy}>Pilih file nominatif</button></section>
-    {/if}
 
     {:else if view === 'loans'}
       <section class="analysis-section"><div class="section-heading"><div><h2>Data pinjaman</h2><p>Pencarian dan rincian berdasarkan periode, identitas ditampilkan tersamarkan.</p></div><button class="primary" onclick={() => editLoan()} disabled={!submissions.some(item => item.status === 'committed') || busy}>Tambah pinjaman</button></div>
@@ -563,8 +563,8 @@
   <div class="modal-backdrop" role="presentation">
     <dialog open class="confirm-modal" aria-labelledby="confirm-title">
       <div class="eyebrow">KONFIRMASI IMPOR</div><h2 id="confirm-title">Simpan file terpilih?</h2>
-      <p>{selected.size} file akan disimpan ke sesi lokal setelah lulus pemeriksaan. Periksa jumlah baris, platform dan periode berikut. File sumber tidak diubah.</p>
-      <ul class="review-list">{#each reviewRows as row (row.path)}<li><strong>{row.file_name}{row.sheet_name ? ` · ${row.sheet_name}` : ''}</strong><span>{candidates.find(item => item.path === row.path)?.platform_name || 'Platform belum diisi'} · {candidates.find(item => item.path === row.path)?.reporting_period || 'Periode belum diisi'} · {row.valid ? `${row.accepted_rows.toLocaleString('id-ID')} baris siap${selected.has(row.path) ? ' · dipilih' : ' · tidak dipilih'}` : 'File tidak valid'} · header baris {row.header_row ?? '—'}</span>{#if candidates.find(item => item.path === row.path)?.replaces_submission_id}<small>Mengganti: {submissions.find(sub => sub.submission_id === candidates.find(item => item.path === row.path)?.replaces_submission_id)?.file_name ?? 'submission tidak ditemukan'}</small>{:else}<small>Bagian baru</small>{/if}{#if row.errors.length}<small>Error: {row.errors.join('; ')}</small>{/if}{#if row.valid}<details><summary>Periksa pemetaan · {row.unmapped_columns?.length ?? 0} kolom belum dipetakan</summary><small>{row.mapping?.map(item => `${item.field} ← ${item.column || `kolom ${item.index}`}`).join('; ')}</small>{#if row.unmapped_columns?.length}<small>Belum dipetakan: {row.unmapped_columns.join(', ')}</small>{/if}</details>{/if}{#if row.warnings.length}<small>{row.warning_count} peringatan{row.warning_count > row.warnings.length ? ` (menampilkan ${row.warnings.length} pertama)` : ''} · {row.warnings.map(warning => `baris ${warning.row}: ${warning.reason}`).join('; ')}</small>{/if}</li>{/each}</ul>
+      <p>{selected.size} file terpilih akan diproses ke sesi lokal. Baris beridentitas tidak valid dilewati; file sumber tidak diubah.</p>
+      <ul class="review-list">{#each reviewRows as row (row.path)}<li><strong>{row.file_name}{row.sheet_name ? ` · ${row.sheet_name}` : ''}</strong><span>{candidates.find(item => item.path === row.path)?.platform_name || 'Platform belum diisi'} · {candidates.find(item => item.path === row.path)?.reporting_period || 'Periode belum diisi'} · {row.valid ? `${row.accepted_rows.toLocaleString('id-ID')} baris diterima · ${row.skipped_rows.toLocaleString('id-ID')} dilewati${selected.has(row.path) ? ' · dipilih' : ' · tidak dipilih'}` : 'File tidak valid'} · header baris {row.header_row ?? '—'}</span>{#if candidates.find(item => item.path === row.path)?.replaces_submission_id}<small>Mengganti: {submissions.find(sub => sub.submission_id === candidates.find(item => item.path === row.path)?.replaces_submission_id)?.file_name ?? 'submission tidak ditemukan'}</small>{:else}<small>Bagian baru</small>{/if}{#if row.errors.length}<small>Error file: {row.errors.join('; ')}</small>{/if}{#if row.valid}<details><summary>Periksa pemetaan · {row.unmapped_columns?.length ?? 0} kolom belum dipetakan</summary><small>{row.mapping?.map(item => `${item.field} ← ${item.column || `kolom ${item.index}`}`).join('; ')}</small>{#if row.unmapped_columns?.length}<small>Belum dipetakan: {row.unmapped_columns.join(', ')}</small>{/if}</details>{/if}{#if row.warnings.length}<small>{row.warning_count} catatan{row.warning_count > row.warnings.length ? ` (menampilkan ${row.warnings.length} pertama)` : ''} · {row.warnings.map(warning => `baris ${warning.row}: ${warning.reason}`).join('; ')}</small>{/if}</li>{/each}</ul>
       <div class="confirm-actions"><button class="secondary" onclick={() => reviewOpen = false} disabled={busy}>Kembali</button><button class="secondary" onclick={exportValidationReport} disabled={busy}>Simpan laporan validasi</button><button class="primary" onclick={commitImport} disabled={busy || selected.size === 0}>{busy ? 'Menyimpan…' : `Konfirmasi & impor (${selected.size})`}</button></div>
     </dialog>
   </div>
