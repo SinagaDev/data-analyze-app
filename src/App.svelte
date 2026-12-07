@@ -10,7 +10,9 @@
 
   let serviceReady = false
   let serviceError = ''
-  let updateStatus: 'checking' | 'installing' | 'error' | 'ready' = 'checking'
+  let updateStatus: 'checking' | 'available' | 'installing' | 'error' | 'ready' = 'checking'
+  let pendingUpdate: Awaited<ReturnType<typeof check>> = null
+  let updateVersion = ''
   let updateProgress = ''
   let updateError = ''
   let candidates: Candidate[] = []
@@ -168,6 +170,8 @@
     updateStatus = 'checking'
     updateError = ''
     updateProgress = ''
+    pendingUpdate = null
+    updateVersion = ''
     try {
       if (import.meta.env.DEV) {
         updateStatus = 'ready'
@@ -175,19 +179,31 @@
       }
       const update = await check({ timeout: 15000 })
       if (update) {
-        updateStatus = 'installing'
-        updateProgress = `Mengunduh versi ${update.version}`
-        await update.downloadAndInstall(event => {
-          if (event.event === 'Progress') updateProgress = `Mengunduh versi ${update.version} · ${(event.data.chunkLength / 1024 / 1024).toFixed(1)} MB`
-          if (event.event === 'Finished') updateProgress = 'Pembaruan siap dipasang'
-        })
-        updateProgress = 'Memulai ulang aplikasi'
-        await relaunch()
+        pendingUpdate = update
+        updateVersion = update.version
+        updateStatus = 'available'
         return
       }
       updateStatus = 'ready'
     } catch (error) {
       updateError = error instanceof Error ? error.message : 'Pembaruan tidak dapat diperiksa.'
+      updateStatus = 'error'
+    }
+  }
+
+  async function installRequiredUpdate() {
+    if (!pendingUpdate || updateStatus === 'installing') return
+    updateStatus = 'installing'
+    updateError = ''
+    updateProgress = `Mengunduh dan memasang versi ${updateVersion}`
+    try {
+      await pendingUpdate.downloadAndInstall(event => {
+        if (event.event === 'Finished') updateProgress = 'Pembaruan siap dipasang'
+      })
+      updateProgress = 'Memulai ulang aplikasi'
+      await relaunch()
+    } catch (error) {
+      updateError = error instanceof Error ? error.message : 'Pembaruan tidak dapat dipasang.'
       updateStatus = 'error'
     }
   }
@@ -524,14 +540,22 @@
 
 {#if updateStatus !== 'ready'}
   <main class="update-gate" aria-live="polite">
+    <div class="update-dialog" role="dialog" aria-modal="true" aria-labelledby="update-title" aria-describedby="update-description" tabindex="-1">
+    <div class="update-mark" aria-hidden="true">NA</div>
     <div class="eyebrow">NOMINATIF ANALYST / PEMBARUAN</div>
     {#if updateStatus === 'checking'}
-      <h1>Memeriksa pembaruan wajib</h1><p>Aplikasi memastikan versi terbaru sebelum dibuka</p>
+      <h1 id="update-title">Memeriksa pembaruan</h1><p id="update-description">Aplikasi memastikan versi terbaru sebelum dibuka</p>
+    {:else if updateStatus === 'available'}
+      <div class="update-version">Versi {updateVersion} tersedia</div>
+      <h1 id="update-title">Pembaruan wajib</h1>
+      <p id="update-description">Pasang versi terbaru sebelum menggunakan Nominatif Analyst. Aplikasi akan dibuka kembali setelah pembaruan selesai.</p>
+      <button class="primary update-action" onclick={installRequiredUpdate}>Perbarui aplikasi</button>
     {:else if updateStatus === 'installing'}
-      <h1>Pembaruan wajib sedang dipasang</h1><p>{updateProgress || 'Mengunduh dan memasang versi terbaru sebelum aplikasi dibuka'}</p>
+      <h1 id="update-title">Pembaruan wajib sedang dipasang</h1><p id="update-description">{updateProgress || `Mengunduh dan memasang versi ${updateVersion}`}</p>
     {:else}
-      <h1>Pemeriksaan pembaruan gagal</h1><p>{updateError}</p><p>Aplikasi tetap terkunci sampai status pembaruan dapat dipastikan</p><button class="primary" onclick={checkForUpdates}>Coba lagi</button>
+      <h1 id="update-title">{pendingUpdate ? 'Pemasangan pembaruan gagal' : 'Pemeriksaan pembaruan gagal'}</h1><p id="update-description">{updateError}</p><p>Aplikasi tetap terkunci sampai pembaruan selesai atau versi terbaru berhasil dipastikan.</p><button class="primary update-action" onclick={checkForUpdates}>Coba lagi</button>
     {/if}
+    </div>
   </main>
 {:else}
 <div class="shell">
