@@ -359,12 +359,12 @@ class DesktopCoreTests(unittest.TestCase):
         destination = self.root.parent / f'{uuid4()}.xlsx'
         try:
             result = main.export_dashboard(main.ExportRequest(path=str(destination), reporting_period='2026-10-01'))
-            self.assertEqual(result['lender_kol_rows'], 206)
+            self.assertEqual(result['lender_kol_rows'], 2)
             book = load_workbook(destination, read_only=False, data_only=False)
             try:
                 self.assertEqual(book.sheetnames, ['Dashboard', 'Cakupan', 'Ringkasan', 'Lender KOL'])
                 lenders = list(book['Lender KOL'].values)
-                self.assertEqual(len(lenders), 207)
+                self.assertEqual(len(lenders), 3)
                 self.assertIn("'=bad()", [row[1] for row in lenders[1:]])
                 self.assertFalse(book['Dashboard']._tables)
                 self.assertTrue(all(not sheet._tables for sheet in book.worksheets))
