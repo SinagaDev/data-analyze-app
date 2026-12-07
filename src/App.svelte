@@ -87,16 +87,38 @@
       const percent = total > 0 ? item.outstanding_amount * 100 / total : 0
       const start = angle
       angle += percent * 3.6
-      return { name: item.lender_name, amount: item.outstanding_amount, percent, start, end: angle, color: lenderChartColors[index % lenderChartColors.length] }
+      return { id: item.lender_ref, name: item.lender_name, amount: item.outstanding_amount, percent, start, end: angle, color: lenderChartColors[index % lenderChartColors.length] }
     })
     return { slices, background: slices.length ? `conic-gradient(${slices.map(item => `${item.color} ${item.start.toFixed(3)}deg ${item.end.toFixed(3)}deg`).join(', ')})` : 'conic-gradient(#e5e7eb 0deg 360deg)' }
+  }
+  function setHoveredLender(platformName: string, lenderRef: string | null) {
+    hoveredLenderByPlatform = { ...hoveredLenderByPlatform, [platformName]: lenderRef }
+  }
+  function hoverLenderPie(event: MouseEvent, platformName: string, slices: { id: string; start: number; end: number }[]) {
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    const dx = event.clientX - rect.left - rect.width / 2
+    const dy = event.clientY - rect.top - rect.height / 2
+    if (Math.hypot(dx, dy) < Math.min(rect.width, rect.height) / 2 * 0.66) return
+    const angle = (Math.atan2(dy, dx) * 180 / Math.PI + 90 + 360) % 360
+    const slice = slices.find(item => angle >= item.start && angle < item.end)
+    setHoveredLender(platformName, slice?.id ?? null)
+  }
+  function navigateLenderPie(event: KeyboardEvent, platformName: string, slices: { id: string }[]) {
+    if (event.key === 'Escape') { setHoveredLender(platformName, null); return }
+    if (!['ArrowRight', 'ArrowLeft'].includes(event.key) || !slices.length) return
+    event.preventDefault()
+    const current = slices.findIndex(item => item.id === hoveredLenderByPlatform[platformName])
+    const next = current < 0
+      ? (event.key === 'ArrowLeft' ? slices.length - 1 : 0)
+      : (current + (event.key === 'ArrowRight' ? 1 : -1) + slices.length) % slices.length
+    setHoveredLender(platformName, slices[next].id)
   }
   type Summary = { reporting_period: string; platforms: { platform_name: string; loan_rows: number; outstanding_amount: number | null; twp90_amount: number | null; twp90_percent: number | null; npf_gross_amount: number | null; npf_valid_outstanding: number | null; npf_gross_percent: number | null; quality_codes: { label: string; outstanding_amount: number }[]; dpd_buckets: { bucket: string; outstanding_amount: number }[]; missing_dpd_rows: number; missing_kol_rows: number; missing_amount_rows: number; negative_amount_rows: number }[] }
   let dashboard: Summary | null = null
   let allDashboard: Summary | null = null
   type Lender = { platform_name: string; lender_ref: string; lender_name: string; lender_key_type: string; grouped_count?: number; outstanding_amount: number; platform_outstanding: number; lender_share_percent: number | null; loan_count: number; borrower_count: number; quality_codes: { code: string | null; outstanding_amount: number; outstanding_share_percent: number | null; loan_count: number; borrower_count: number }[] }
   type LenderEvidence = { borrower_name: string | null; borrower_ref: string | null; loan_id: string | null; contract_no: string | null; quality_code: number | null; outstanding_amount: string | null; source_file: string; source_row_no: number }
-  type Borrower = { borrower_key: string; borrower_ref: string; borrower_name: string; total_outstanding: number | null; platform_count: number; criteria_flags: { platforms_gt3: boolean; outstanding_gt_100m: boolean; kol_3_5: boolean; quality_different: boolean; within_platform_difference: boolean; across_platform_difference: boolean }; within_platform_difference: boolean; across_platform_difference: boolean; platforms: { platform_name: string; outstanding_amount: number | null; quality_codes: number[] }[] }
+  type Borrower = { borrower_key: string; borrower_ref: string; borrower_identity_no: string | null; borrower_name: string; total_outstanding: number | null; platform_count: number; criteria_flags: { platforms_gt3: boolean; outstanding_gt_100m: boolean; kol_3_5: boolean; quality_different: boolean; within_platform_difference: boolean; across_platform_difference: boolean }; within_platform_difference: boolean; across_platform_difference: boolean; platforms: { platform_name: string; outstanding_amount: number | null; quality_codes: number[] }[] }
   let lenders: Lender[] = []
   let lenderCoverage = { missing_lender_rows: 0, unassigned_outstanding: 0, missing_outstanding_rows: 0 }
   let lenderEvidence: { lender: Lender; items: LenderEvidence[]; total: number; offset: number } | null = null
@@ -107,6 +129,8 @@
   let borrowerSearch = ''
   let borrowerCriteria: string[] = []
   let borrowerOffset = 0
+  let borrowerPageSize = 20
+  let hoveredLenderByPlatform: Record<string, string | null> = {}
   let selectedPlatforms: string[] = []
   let dashboardMatrixPlatforms: string[] = []
   let availablePlatforms: string[] = []
@@ -332,9 +356,9 @@
     void changeDashboardMonth()
   }
 
-  async function loadBorrowers(month = dashboardMonth, platforms = selectedPlatforms, offset = borrowerOffset, search = borrowerSearch, criteria = borrowerCriteria) {
+  async function loadBorrowers(month = dashboardMonth, platforms = selectedPlatforms, offset = borrowerOffset, search = borrowerSearch, criteria = borrowerCriteria, limit = borrowerPageSize) {
     const params = new URLSearchParams({
-      reporting_period: `${month}-01`, limit: '50', offset: String(offset),
+      reporting_period: `${month}-01`, limit: String(limit), offset: String(offset),
       search, criteria_json: JSON.stringify(criteria), platforms_json: JSON.stringify(platforms),
     })
     return api<{ items: Borrower[]; total: number; matched_total: number; missing_identity_rows: number }>(`/dashboard/borrower-exposures?${params}`)
@@ -361,7 +385,7 @@
   }
 
   async function moveBorrowerPage(step: number) {
-    borrowerOffset = Math.max(0, Math.min(borrowerOffset + step * 50, Math.max(0, borrowerTotal - 1)))
+    borrowerOffset = Math.max(0, Math.min(borrowerOffset + step * borrowerPageSize, Math.max(0, borrowerTotal - 1)))
     try {
       const result = await loadBorrowers()
       borrowers = result.items
@@ -675,13 +699,16 @@
           {#each dashboard.platforms.filter(platform => platform.loan_rows > 0) as platform (platform.platform_name)}
             {@const platformLenders = lenders.filter(lender => lender.platform_name === platform.platform_name).sort((a, b) => b.outstanding_amount - a.outstanding_amount)}
             {@const chart = lenderChartData(platformLenders, platform.outstanding_amount ?? 0)}
+            {@const hoveredLender = chart.slices.find(item => item.id === hoveredLenderByPlatform[platform.platform_name])}
             <div class="platform-lender-block"><div class="platform-lender-heading"><b>{platform.platform_name}</b><small>Total outstanding platform {money(platform.outstanding_amount)}</small></div>
               {#if platformLenders.length}
-                <div class="lender-summary-chart"><div class="lender-pie" role="img" aria-label={`Grafik porsi pendanaan ${platformLenders.length} lender di ${platform.platform_name}`} style={`background:${chart.background}`}><span><small>Total lender</small><b>{platformLenders.length}</b></span></div>
+                <div class="lender-summary-chart"><button type="button" class="lender-pie" class:is-active={Boolean(hoveredLender)} aria-label={`Grafik porsi pendanaan lender di ${platform.platform_name}. Gunakan tombol panah untuk memilih lender.`} aria-pressed={Boolean(hoveredLender)} style={`background:${chart.background}`} onmousemove={(event) => hoverLenderPie(event, platform.platform_name, chart.slices)} onmouseleave={() => setHoveredLender(platform.platform_name, null)} onkeydown={(event) => navigateLenderPie(event, platform.platform_name, chart.slices)} onclick={() => setHoveredLender(platform.platform_name, hoveredLender ? null : chart.slices[0]?.id ?? null)}>
+                  {#if hoveredLender}<span class="lender-pie-active" title={hoveredLender.name}><small>{hoveredLender.name}</small><b>{hoveredLender.percent.toFixed(1)}%</b></span>{:else}<span><small>Total lender</small><b>{platformLenders.length}</b></span>{/if}
+                </button>
                   <div class="lender-chart-legend" aria-label={`Ringkasan porsi lender ${platform.platform_name}`}>{#each chart.slices as slice}<div class="lender-chart-legend-item"><i style={`background:${slice.color}`}></i><span>{slice.name}</span><b>{slice.percent.toFixed(1)}%</b></div>{/each}</div>
                 </div>
                 <div class="table-wrap matrix-scroll"><table class="lender-detail-table"><thead><tr><th>Lender</th><th class="text-right">Outstanding</th><th class="text-right">Porsi platform</th><th>Porsi KOL borrower di lender</th></tr></thead><tbody>
-                  {#each platformLenders as lender (`${lender.platform_name}:${lender.lender_ref}`)}<tr><td><strong>{lender.lender_name}</strong><small>{lender.lender_key_type === 'grouped' ? `${lender.grouped_count} lender dengan porsi masing-masing ≤1%` : lender.lender_key_type === 'identity' ? 'Dikelompokkan menurut nomor identitas lender' : lender.lender_key_type === 'name' ? 'Fallback nama ternormalisasi; dapat ambigu' : lender.lender_key_type === 'unassigned' ? 'Lender tidak teridentifikasi' : 'ID lender'}</small></td><td class="text-right">{money(lender.outstanding_amount)}</td><td class="text-right">{lender.platform_outstanding ? `${(lender.outstanding_amount * 100 / lender.platform_outstanding).toFixed(2)}%` : '—'}</td><td><div class="grade-list">{#each lender.quality_codes as quality, i (`${quality.code}-${i}`)}<span class="grade">{quality.code === null ? 'Tidak diketahui' : `Kol ${quality.code}`}<small>{lender.borrower_count ? `${(quality.borrower_count * 100 / lender.borrower_count).toFixed(2)}% borrower · ${quality.borrower_count.toLocaleString('id-ID')} borrower · ` : ''}{quality.outstanding_share_percent?.toFixed(2) ?? '0.00'}% outstanding · {quality.loan_count.toLocaleString('id-ID')} pinjaman</small></span>{/each}</div><button class="link-button" onclick={() => showLenderEvidence(lender)}>Lihat bukti</button></td></tr>{/each}
+                  {#each platformLenders as lender (`${lender.platform_name}:${lender.lender_ref}`)}<tr><td><strong>{lender.lender_name}</strong>{#if lender.lender_key_type !== 'id'}<small>{lender.lender_key_type === 'grouped' ? `${lender.grouped_count} lender dengan porsi masing-masing ≤1%` : lender.lender_key_type === 'identity' ? 'Dikelompokkan menurut nomor identitas lender' : lender.lender_key_type === 'name' ? 'Fallback nama ternormalisasi; dapat ambigu' : lender.lender_key_type === 'unassigned' ? 'Lender tidak teridentifikasi' : ''}</small>{/if}</td><td class="text-right">{money(lender.outstanding_amount)}</td><td class="text-right">{lender.platform_outstanding ? `${(lender.outstanding_amount * 100 / lender.platform_outstanding).toFixed(2)}%` : '—'}</td><td><div class="grade-list">{#each lender.quality_codes as quality, i (`${quality.code}-${i}`)}<span class="grade">{quality.code === null ? 'Tidak diketahui' : `Kol ${quality.code}`}<small>{lender.borrower_count ? `${(quality.borrower_count * 100 / lender.borrower_count).toFixed(2)}% borrower · ${quality.borrower_count.toLocaleString('id-ID')} borrower · ` : ''}{quality.outstanding_share_percent?.toFixed(2) ?? '0.00'}% outstanding · {quality.loan_count.toLocaleString('id-ID')} pinjaman</small></span>{/each}</div><button class="link-button" onclick={() => showLenderEvidence(lender)}>Lihat bukti</button></td></tr>{/each}
                 </tbody></table></div>
               {:else}<p class="empty-inline">Rincian lender belum tersedia.</p>{/if}
             </div>
@@ -692,11 +719,11 @@
 
       <section class="analysis-section dashboard-card" aria-label="Borrower berdasarkan exposure dan kualitas KOL">
         <div class="dashboard-card-heading"><div><div class="eyebrow">BORROWER LINTAS PLATFORM</div><h3>Borrower dengan exposure dan KOL terpilih</h3><p>{borrowerTotal.toLocaleString('id-ID')} borrower memenuhi minimal satu kriteria · data {selectedMonthLabel()}.</p></div></div>
-        <div class="borrower-filters web-borrower-filters"><label class="borrower-search"><input bind:value={borrowerSearch} onkeydown={(event) => event.key === 'Enter' && applyBorrowerFilters()} placeholder="Cari nama atau referensi tersamarkan…" aria-label="Cari borrower" /></label><label><input type="checkbox" checked={borrowerCriteria.includes('platforms_gt3')} onchange={(event) => changeBorrowerCriterion('platforms_gt3', event.currentTarget.checked)} />Lebih dari 3 platform</label><label><input type="checkbox" checked={borrowerCriteria.includes('outstanding_gt_100m')} onchange={(event) => changeBorrowerCriterion('outstanding_gt_100m', event.currentTarget.checked)} />Outstanding &gt; Rp100 juta</label><label><input type="checkbox" checked={borrowerCriteria.includes('kol_3_5')} onchange={(event) => changeBorrowerCriterion('kol_3_5', event.currentTarget.checked)} />Memiliki Kol 3–5</label><label><input type="checkbox" checked={borrowerCriteria.includes('quality_different')} onchange={(event) => changeBorrowerCriterion('quality_different', event.currentTarget.checked)} />KOL berbeda</label><button class="secondary" onclick={applyBorrowerFilters}>Cari / filter</button></div>
+        <div class="borrower-filters web-borrower-filters"><label class="borrower-search"><input bind:value={borrowerSearch} onkeydown={(event) => event.key === 'Enter' && applyBorrowerFilters()} placeholder="Cari nama atau NIK…" aria-label="Cari borrower berdasarkan nama atau NIK" /></label><label><input type="checkbox" checked={borrowerCriteria.includes('platforms_gt3')} onchange={(event) => changeBorrowerCriterion('platforms_gt3', event.currentTarget.checked)} />Lebih dari 3 platform</label><label><input type="checkbox" checked={borrowerCriteria.includes('outstanding_gt_100m')} onchange={(event) => changeBorrowerCriterion('outstanding_gt_100m', event.currentTarget.checked)} />Outstanding &gt; Rp100 juta</label><label><input type="checkbox" checked={borrowerCriteria.includes('kol_3_5')} onchange={(event) => changeBorrowerCriterion('kol_3_5', event.currentTarget.checked)} />Memiliki Kol 3–5</label><label><input type="checkbox" checked={borrowerCriteria.includes('quality_different')} onchange={(event) => changeBorrowerCriterion('quality_different', event.currentTarget.checked)} />KOL berbeda</label><button class="secondary" onclick={applyBorrowerFilters}>Cari / filter</button></div>
         {#if borrowers.length}<div class="table-wrap matrix-scroll"><table class="borrower-detail-table"><thead><tr><th>Borrower</th><th>Total outstanding</th><th>Platform dan KOL</th><th>Kriteria terpenuhi</th></tr></thead><tbody>
-          {#each borrowers as borrower (borrower.borrower_key)}<tr><td><button class="borrower-name" onclick={() => openEvidence(borrower)}>{borrower.borrower_name || 'Nama tidak tersedia'}</button><small>{borrower.borrower_ref}</small></td><td class="text-right"><b>{money(borrower.total_outstanding)}</b></td><td><div class="grade-list">{#each borrower.platforms as item (`${borrower.borrower_key}:${item.platform_name}`)}<span class="grade">{item.platform_name}<small>{item.quality_codes.join(', ') || 'KOL tidak tersedia'}</small></span>{/each}</div></td><td>{#if borrower.criteria_flags.platforms_gt3}<span class="flag">&gt;3 platform</span>{/if}{#if borrower.criteria_flags.outstanding_gt_100m}<span class="flag">&gt;Rp100 jt</span>{/if}{#if borrower.criteria_flags.kol_3_5}<span class="flag">KOL 3–5</span>{/if}{#if borrower.criteria_flags.quality_different}<span class="flag">KOL berbeda</span>{/if}{#if borrower.within_platform_difference}<small class="cell-note">Berbeda dalam platform</small>{/if}{#if borrower.across_platform_difference}<small class="cell-note">Berbeda lintas platform</small>{/if}</td></tr>{/each}
+          {#each borrowers as borrower (borrower.borrower_key)}<tr><td><button class="borrower-name" onclick={() => openEvidence(borrower)}>{borrower.borrower_name || 'Nama tidak tersedia'}</button><small class="borrower-nik">NIK KTP: {borrower.borrower_identity_no ?? 'Tidak tersedia'}</small></td><td class="text-right"><b>{money(borrower.total_outstanding)}</b></td><td><div class="grade-list">{#each borrower.platforms as item (`${borrower.borrower_key}:${item.platform_name}`)}<span class="grade">{item.platform_name}<small>{item.quality_codes.join(', ') || 'KOL tidak tersedia'}</small></span>{/each}</div></td><td>{#if borrower.criteria_flags.platforms_gt3}<span class="flag">&gt;3 platform</span>{/if}{#if borrower.criteria_flags.outstanding_gt_100m}<span class="flag">&gt;Rp100 jt</span>{/if}{#if borrower.criteria_flags.kol_3_5}<span class="flag">KOL 3–5</span>{/if}{#if borrower.criteria_flags.quality_different}<span class="flag">KOL berbeda</span>{/if}{#if borrower.within_platform_difference}<small class="cell-note">Berbeda dalam platform</small>{/if}{#if borrower.across_platform_difference}<small class="cell-note">Berbeda lintas platform</small>{/if}</td></tr>{/each}
         </tbody></table></div>{:else}<div class="dashboard-empty"><b>{borrowerMatchedTotal && !borrowerTotal ? 'Tidak ada borrower yang memenuhi kriteria terpilih' : 'Belum ada borrower yang berhasil dicocokkan'}</b><span>Periksa cakupan dan kelengkapan identitas pada data lokal.</span></div>{/if}
-        <div class="pagination"><span>Menampilkan {borrowerTotal ? borrowerOffset + 1 : 0}–{Math.min(borrowerOffset + 50, borrowerTotal)} dari {borrowerTotal.toLocaleString('id-ID')} · identitas tidak tersedia: {missingIdentityRows.toLocaleString('id-ID')} baris</span><div><button class="secondary" onclick={() => moveBorrowerPage(-1)} disabled={borrowerOffset === 0}>Sebelumnya</button><button class="secondary" onclick={() => moveBorrowerPage(1)} disabled={borrowerOffset + 50 >= borrowerTotal}>Berikutnya</button></div></div>
+        <div class="pagination borrower-pagination"><span>Menampilkan {borrowerTotal ? borrowerOffset + 1 : 0}–{Math.min(borrowerOffset + borrowerPageSize, borrowerTotal)} dari {borrowerTotal.toLocaleString('id-ID')} · identitas tidak tersedia: {missingIdentityRows.toLocaleString('id-ID')} baris</span><div class="borrower-pagination-controls"><label>Baris <select aria-label="Jumlah borrower per halaman" value={borrowerPageSize} onchange={(event) => { borrowerPageSize = Number(event.currentTarget.value); borrowerOffset = 0; void applyBorrowerFilters() }}><option value="20">20</option><option value="50">50</option><option value="100">100</option></select></label><button class="secondary" onclick={() => moveBorrowerPage(-1)} disabled={borrowerOffset === 0}>Sebelumnya</button><button class="secondary" onclick={() => moveBorrowerPage(1)} disabled={borrowerOffset + borrowerPageSize >= borrowerTotal}>Berikutnya</button></div></div>
       </section>
 
 
@@ -705,7 +732,7 @@
         <div class="table-wrap"><table><thead><tr><th>File</th><th>Platform</th><th>Periode</th><th>Baris</th><th>Status</th><th>Diimpor</th><th></th></tr></thead><tbody>{#each submissions as item (item.submission_id)}<tr><td>{item.file_name}</td><td>{item.platform_name}</td><td>{item.reporting_period.slice(0,7)}</td><td>{item.accepted_rows.toLocaleString('id-ID')}</td><td>{item.status === 'committed' ? 'Aktif' : 'Digantikan'}</td><td>{new Date(item.created_at).toLocaleString('id-ID')}</td><td><button class="secondary" disabled={busy || item.status !== 'committed'} onclick={() => deleteSubmission(item)}>Hapus</button></td></tr>{/each}</tbody></table></div>
       </section>
     {:else}
-      <section class="analysis-section"><div class="section-heading"><div><h2>Privasi dan koneksi</h2><p>Analisis lokal berjalan di perangkat. Tautan SharePoint diakses hanya ketika diminta.</p></div></div><div class="table-wrap"><table><tbody><tr><td>Identitas borrower</td><td>Disamarkan pada tampilan dan ekspor.</td></tr><tr><td>Pencocokan lintas platform</td><td>Aktif untuk identitas yang valid, menggunakan kunci HMAC sesi.</td></tr><tr><td>Layanan lokal</td><td>{serviceReady ? 'Siap · 127.0.0.1' : 'Belum siap'}</td></tr><tr><td>Sesi</td><td>Database dan staging dibersihkan pada pembukaan aplikasi berikutnya. Ekspor hasil sebelum menutup.</td></tr></tbody></table></div></section>
+      <section class="analysis-section"><div class="section-heading"><div><h2>Privasi dan koneksi</h2><p>Analisis lokal berjalan di perangkat. Tautan SharePoint diakses hanya ketika diminta.</p></div></div><div class="table-wrap"><table><tbody><tr><td>Identitas borrower</td><td>NIK lengkap tampil pada daftar borrower di sesi lokal; bukti pinjaman dan ekspor tetap memakai referensi tersamarkan. Database sesi dilindungi izin file privat dan dihapus saat aplikasi dibuka kembali.</td></tr><tr><td>Pencocokan lintas platform</td><td>Aktif untuk identitas yang valid, menggunakan kunci HMAC sesi.</td></tr><tr><td>Layanan lokal</td><td>{serviceReady ? 'Siap · 127.0.0.1' : 'Belum siap'}</td></tr><tr><td>Sesi</td><td>Database dan staging dibersihkan pada pembukaan aplikasi berikutnya. Ekspor hasil sebelum menutup.</td></tr></tbody></table></div></section>
       <section class="analysis-section"><div class="section-heading"><div><h2>Penyimpanan lokal</h2><p>Direktori data sesi dan ruang yang tersedia pada perangkat.</p></div></div><div class="table-wrap"><table><tbody><tr><td>Direktori</td><td>{storage?.location ?? 'Tidak tersedia'}</td></tr><tr><td>Data sesi</td><td>{storage ? `${(storage.used_bytes / 1024 / 1024).toFixed(1)} MB` : 'Tidak tersedia'}</td></tr><tr><td>Ruang kosong</td><td>{storage ? `${(storage.free_bytes / 1024 / 1024 / 1024).toFixed(2)} GB` : 'Tidak tersedia'}</td></tr></tbody></table></div></section>
     {/if}
 

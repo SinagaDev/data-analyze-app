@@ -121,7 +121,7 @@ def initialize_session() -> None:
             );
             CREATE TABLE loans (
                 submission_id UUID NOT NULL, source_row_no UBIGINT NOT NULL, platform_name VARCHAR NOT NULL,
-                lender_id VARCHAR, lender_identity_no VARCHAR, lender_name VARCHAR, borrower_match_key VARCHAR, borrower_ref VARCHAR, borrower_name VARCHAR,
+                lender_id VARCHAR, lender_identity_no VARCHAR, lender_name VARCHAR, borrower_match_key VARCHAR, borrower_ref VARCHAR, borrower_identity_no VARCHAR, borrower_name VARCHAR,
                 loan_id VARCHAR, contract_no VARCHAR, credit_grade VARCHAR, days_past_due BIGINT,
                 outstanding_amount DECIMAL(24,2), quality_code SMALLINT,
                 source_file VARCHAR NOT NULL, reporting_period DATE NOT NULL,
@@ -955,7 +955,7 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                                 kol = parse_kol(raw("quality_code"), meta.format.number_locale)
                                 match_key, borrower_ref = borrower_identity_hash(val("borrower_identity_no"), val("borrower_birth_date"))
                                 write_row((submission_id, row_no, meta.platform_name.strip(), val("lender_id"), val("lender_identity_no"), val("lender_name"),
-                                    match_key, borrower_ref, val("borrower_name"), val("loan_id"), val("contract_no"),
+                                    match_key, borrower_ref, identity_value, val("borrower_name"), val("loan_id"), val("contract_no"),
                                     val("credit_grade"), dpd, amount, kol, source.name, meta.reporting_period))
                                 count += 1
                         if count:
@@ -1207,12 +1207,12 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
         predicates.append("(" + " OR ".join(criteria[item] for item in dict.fromkeys(selected_criteria)) + ")")
     query = search.strip().casefold()[:100]
     if query:
-        predicates.append("(lower(coalesce(b.borrower_name,'')) LIKE ? OR lower(coalesce(b.borrower_ref,'')) LIKE ? OR EXISTS (SELECT 1 FROM current_loans x WHERE x.borrower_match_key=b.match_key AND x.reporting_period=? AND (NOT ? OR x.platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND lower(x.platform_name) LIKE ?))")
-        params.extend([f"%{query}%", f"%{query}%", reporting_period, bool(names), names, f"%{query}%"])
+        predicates.append("(lower(coalesce(b.borrower_name,'')) LIKE ? OR lower(coalesce(b.borrower_ref,'')) LIKE ? OR EXISTS (SELECT 1 FROM current_loans x WHERE x.borrower_match_key=b.match_key AND x.reporting_period=? AND (NOT ? OR x.platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND (lower(x.platform_name) LIKE ? OR lower(coalesce(x.borrower_identity_no,'')) LIKE ?)))")
+        params.extend([f"%{query}%", f"%{query}%", reporting_period, bool(names), names, f"%{query}%", f"%{query}%"])
     filter_sql = " AND " + " AND ".join(predicates) if predicates else ""
     with DB_LOCK, database_connection() as db:
         base_query = """WITH borrower_platform AS (
-            SELECT borrower_match_key AS match_key, platform_name, min(borrower_ref) AS borrower_ref, min(borrower_name) AS borrower_name,
+            SELECT borrower_match_key AS match_key, platform_name, min(borrower_ref) AS borrower_ref, min(borrower_identity_no) AS borrower_identity_no, min(borrower_name) AS borrower_name,
                 sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0) AS amount,
                 count(*) AS loan_count, bool_or(quality_code IN (3,4,5)) AS has_bad_kol,
                 count(DISTINCT quality_code) AS kol_count,
@@ -1220,7 +1220,7 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
             FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND borrower_match_key IS NOT NULL
             GROUP BY borrower_match_key, platform_name
         ), borrower_summary AS (
-            SELECT match_key, min(borrower_ref) AS borrower_ref, min(borrower_name) AS borrower_name, sum(amount) AS total_amount,
+            SELECT match_key, min(borrower_ref) AS borrower_ref, min(borrower_identity_no) AS borrower_identity_no, min(borrower_name) AS borrower_name, sum(amount) AS total_amount,
                 count(*) FILTER (WHERE coalesce(amount,0)>0) AS positive_platforms,
                 bool_or(has_bad_kol) AS has_bad_kol, sum(kol_count) AS per_platform_kol_count,
                 bool_or(kol_count>1) AS within_difference,
@@ -1232,7 +1232,7 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
             FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND borrower_match_key IS NOT NULL
             GROUP BY borrower_match_key
         ) SELECT b.match_key, b.borrower_name, b.total_amount, b.positive_platforms, b.has_bad_kol,
-            k.code_count, b.platforms, b.borrower_ref, b.within_difference, b.quality_platforms FROM borrower_summary b JOIN distinct_kols k USING(match_key)
+            k.code_count, b.platforms, b.borrower_ref, b.borrower_identity_no, b.within_difference, b.quality_platforms FROM borrower_summary b JOIN distinct_kols k USING(match_key)
         WHERE (b.positive_platforms>3 OR b.total_amount>100000000 OR b.has_bad_kol OR (b.per_platform_kol_count>0 AND k.code_count>1))"""
         filtered_query = base_query + filter_sql
         matched_total = db.execute(f"SELECT count(*) FROM ({base_query}) q", base_params).fetchone()[0]
@@ -1241,14 +1241,16 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
                           [*params, limit, offset]).fetchall()
         missing_identity_rows = db.execute("SELECT count(*) FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND borrower_match_key IS NULL", [reporting_period, bool(names), names]).fetchone()[0]
     items = []
-    for match_key, borrower_name, amount, platforms_count, has_bad, code_count, platform_rows, borrower_ref, within_sql, quality_platforms in rows:
+    for match_key, borrower_name, amount, platforms_count, has_bad, code_count, platform_rows, borrower_ref, borrower_identity_no, within_sql, quality_platforms in rows:
         sets = [set(str(code) for code in (item["quality_codes"] or [])) for item in platform_rows]
         within_difference = bool(within_sql)
         across_difference = any(a != b for i, left in enumerate(sets) for right in sets[i + 1:] if left and right for a in left for b in right)
         quality_difference = within_difference or across_difference
         platform_items = [{"platform_name": row["platform_name"], "outstanding_amount": float(row["amount"]) if row["amount"] is not None else None,
                            "loan_count": row["loan_count"], "quality_codes": row["quality_codes"] or []} for row in platform_rows]
-        items.append({"borrower_key": match_key, "borrower_ref": borrower_ref or "Tidak dapat dicocokkan", "borrower_name": borrower_name,
+        items.append({"borrower_key": match_key, "borrower_ref": borrower_ref or "Tidak dapat dicocokkan",
+            "borrower_identity_no": borrower_identity_no if borrower_identity_no and re.fullmatch(r"[0-9]{16}", str(borrower_identity_no)) else None,
+            "borrower_name": borrower_name,
             "total_outstanding": float(amount) if amount is not None else None, "platform_count": platforms_count, "has_kol_3_5": bool(has_bad),
             "has_quality_variation": quality_difference, "within_platform_difference": within_difference,
             "across_platform_difference": across_difference,
