@@ -23,6 +23,15 @@ for artifact_dir, target, pattern in (
     signature_path = Path(f"{bundle}.sig")
     if not signature_path.is_file():
         raise SystemExit(f"Missing signature for {target}: {signature_path}")
+    if target.startswith("darwin-"):
+        architecture = "macos-arm64" if target == "darwin-aarch64" else "macos-x64"
+        suffix = f"-{architecture}.app.tar.gz"
+        if not bundle.name.endswith(suffix):
+            renamed_bundle = bundle.with_name(bundle.name.replace(".app.tar.gz", suffix))
+            signature_path.rename(Path(f"{renamed_bundle}.sig"))
+            bundle.rename(renamed_bundle)
+            bundle = renamed_bundle
+            signature_path = Path(f"{bundle}.sig")
     asset = quote(bundle.name.replace(" ", "."), safe="-_.")
     platforms[target] = {
         "url": f"https://github.com/{repository}/releases/download/{tag}/{asset}",
