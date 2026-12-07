@@ -309,22 +309,9 @@
     }
   }
 
-  let view: 'upload' | 'dashboard' | 'loans' | 'submissions' | 'settings' = 'upload'
-  type Loan = { platform_name: string; lender_name: string | null; borrower_name: string | null; borrower_ref: string | null; loan_id: string | null; outstanding_amount: string | null; quality_code: number | null; days_past_due: number | null; source_file: string; source_row_no: number; submission_id: string; contract_no: string | null; credit_grade: string | null }
+  let view: 'upload' | 'dashboard' | 'submissions' | 'settings' = 'upload'
   type Submission = { submission_id: string; platform_name: string; reporting_period: string; file_name: string; accepted_rows: number; created_at: string; status: string; replaces_submission_id: string | null }
-  let loans: Loan[] = []
-  let loanTotal = 0
-  let loanOffset = 0
-  let loanSearch = ''
   let submissions: Submission[] = []
-  async function loadLoans() {
-    try {
-      const params = new URLSearchParams({ reporting_period: `${dashboardMonth}-01`, search: loanSearch, limit: '50', offset: String(loanOffset) })
-      const result = await api<{items: Loan[]; total: number}>(`/loans?${params}`)
-      loans = result.items
-      loanTotal = result.total
-    } catch (error) { serviceError = error instanceof Error ? error.message : 'Data pinjaman gagal dimuat.' }
-  }
 
   async function loadSubmissions() {
     try { submissions = (await api<{items: Submission[]}>('/submissions')).items }
@@ -342,7 +329,6 @@
   async function setView(next: typeof view) {
     view = next
     serviceError = ''
-    if (next === 'loans') { loanOffset = 0; await Promise.all([loadLoans(), loadSubmissions()]) }
     if (next === 'submissions') await loadSubmissions()
     if (next === 'dashboard') await refreshDashboard()
     if (next === 'settings') {
@@ -359,51 +345,6 @@
       await loadSubmissions()
       statusMessage = 'Submission dihapus dari sesi dan ringkasan diperbarui.'
     } catch (error) { serviceError = error instanceof Error ? error.message : 'Penghapusan gagal.' }
-    finally { busy = false }
-  }
-
-  let loanDialog = false
-  let sourceDetail: { loan: Loan; items: [string, string | null][]; canonical_values: Record<string, string | null>; source_available: boolean; sheet_name: string | null } | null = null
-  let editingLoan: Loan | null = null
-  let loanForm = { submission_id: '', lender_name: '', borrower_name: '', borrower_identity_no: '', loan_id: '', contract_no: '', credit_grade: '', days_past_due: '', outstanding_amount: '', quality_code: '' }
-
-  async function showSource(loan: Loan) {
-    try {
-      const result = await api<{ items: [string, string | null][]; canonical_values: Record<string, string | null>; source_available: boolean; sheet_name: string | null }>(`/loans/${loan.submission_id}/${loan.source_row_no}/source`)
-      sourceDetail = { loan, ...result }
-    } catch (error) { serviceError = error instanceof Error ? error.message : 'Sumber pinjaman tidak dapat dimuat.' }
-  }
-
-  function editLoan(loan?: Loan) {
-    editingLoan = loan ?? null
-    loanForm = { submission_id: loan?.submission_id ?? submissions.find(item => item.status === 'committed')?.submission_id ?? '', lender_name: loan?.lender_name ?? '', borrower_name: loan?.borrower_name ?? '', borrower_identity_no: '', loan_id: loan?.loan_id ?? '', contract_no: loan?.contract_no ?? '', credit_grade: loan?.credit_grade ?? '', days_past_due: loan?.days_past_due?.toString() ?? '', outstanding_amount: loan?.outstanding_amount?.toString() ?? '', quality_code: loan?.quality_code?.toString() ?? '' }
-    loanDialog = true
-  }
-
-  async function saveLoan() {
-    if (!loanForm.submission_id || !(loanForm.loan_id.trim() || loanForm.contract_no.trim())) { serviceError = 'Pilih submission dan isi ID pinjaman atau nomor kontrak.'; return }
-    busy = true
-    serviceError = ''
-    try {
-      const payload = Object.fromEntries(Object.entries(loanForm).map(([key, value]) => [key, value.trim() || null]))
-      const path = editingLoan ? `/loans/${editingLoan.submission_id}/${editingLoan.source_row_no}` : '/loans'
-      await api(path, { method: editingLoan ? 'PUT' : 'POST', body: JSON.stringify(payload) })
-      loanDialog = false
-      hasSessionData = true
-      await loadLoans()
-      statusMessage = 'Pinjaman tersimpan dan analisis diperbarui.'
-    } catch (error) { serviceError = error instanceof Error ? error.message : 'Pinjaman gagal disimpan.' }
-    finally { busy = false }
-  }
-
-  async function deleteLoan(loan: Loan) {
-    if (!await ask('Hapus pinjaman ini dari sesi? File sumber tidak diubah.', { title: 'Hapus pinjaman', kind: 'warning' })) return
-    busy = true
-    try {
-      await api(`/loans/${loan.submission_id}/${loan.source_row_no}`, { method: 'DELETE' })
-      await loadLoans()
-      statusMessage = 'Pinjaman dihapus dan analisis diperbarui.'
-    } catch (error) { serviceError = error instanceof Error ? error.message : 'Pinjaman gagal dihapus.' }
     finally { busy = false }
   }
 
@@ -571,14 +512,13 @@
     <div class="rail-label">WORKSPACE</div>
     <button class:active={view === "upload"} class="nav" onclick={() => setView("upload")}><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 15.5V20h14v-4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Impor data</span></button>
     <button class:active={view === "dashboard"} class="nav" onclick={() => setView("dashboard")}><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1" stroke="currentColor" stroke-width="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1" stroke="currentColor" stroke-width="1.8"/><rect x="3.5" y="13.5" width="7" height="7" rx="1" stroke="currentColor" stroke-width="1.8"/><path d="M15 14h4m-4 3h4m-4 3h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg><span>Dashboard</span></button>
-    <button class:active={view === "loans"} class="nav" onclick={() => setView("loans")}><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 3.5h9l4 4V20.5H6z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M14.5 3.5v4h4M9 12h7M9 15.5h7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg><span>Data pinjaman</span></button>
     <button class:active={view === "submissions"} class="nav" onclick={() => setView("submissions")}><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 5.5h14v15H5zM8 3.5h14v15" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8 10h8M8 13.5h8M8 17h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg><span>Submission</span></button>
     <button class:active={view === "settings"} class="nav" onclick={() => setView("settings")}><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z" stroke="currentColor" stroke-width="1.8"/><path d="m19 13.4 1.1.8-1.2 2.1-1.3-.5a7.4 7.4 0 0 1-1.5.9l-.2 1.4h-2.4l-.3-1.4a7.4 7.4 0 0 1-1.5-.9l-1.3.5-1.2-2.1 1.1-.8a7.6 7.6 0 0 1 0-1.8l-1.1-.8 1.2-2.1 1.3.5a7.4 7.4 0 0 1 1.5-.9l.3-1.4h2.4l.2 1.4a7.4 7.4 0 0 1 1.5.9l1.3-.5 1.2 2.1-1.1.8a7.6 7.6 0 0 1 0 1.8Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg><span>Pengaturan</span></button>
     <div class="rail-bottom"><span class:online={serviceReady}></span> {serviceReady ? 'Layanan lokal siap' : 'Menghubungkan'}</div>
   </aside>
 
   <main>
-    <header><div><div class="eyebrow">NOMINATIF ANALYST / DESKTOP</div><h1>{view === "upload" ? "Impor data" : view === "dashboard" ? "Dashboard" : view === "loans" ? "Data pinjaman" : view === "submissions" ? "Submission" : "Pengaturan"}</h1></div><div class="period">Sesi analisis lokal <span>·</span> Data dibersihkan saat aplikasi dibuka kembali</div></header>
+    <header><div><div class="eyebrow">NOMINATIF ANALYST / DESKTOP</div><h1>{view === "upload" ? "Impor data" : view === "dashboard" ? "Dashboard" : view === "submissions" ? "Submission" : "Pengaturan"}</h1></div><div class="period">Sesi analisis lokal <span>·</span> Data dibersihkan saat aplikasi dibuka kembali</div></header>
     {#if serviceError}<div class="alert">{serviceError}</div>{/if}
     {#if statusMessage}<div class="notice">{statusMessage}</div>{/if}
     {#if importJobId}<div class="notice">{importProgress || 'Menyiapkan impor…'} <button class="secondary" onclick={cancelImport} disabled={cancelRequested}>{cancelRequested ? 'Membatalkan…' : 'Batalkan impor'}</button></div>{/if}
@@ -618,12 +558,6 @@
     </section>
 
 
-    {:else if view === 'loans'}
-      <section class="analysis-section"><div class="section-heading"><div><h2>Data pinjaman</h2><p>Pencarian dan rincian berdasarkan periode, identitas ditampilkan tersamarkan.</p></div><button class="primary" onclick={() => editLoan()} disabled={!submissions.some(item => item.status === 'committed') || busy}>Tambah pinjaman</button></div>
-        <div class="borrower-filters"><input type="month" bind:value={dashboardMonth} onchange={() => { loanOffset = 0; loadLoans() }} aria-label="Periode pinjaman" /><input bind:value={loanSearch} placeholder="Cari platform, lender, borrower atau ID pinjaman" aria-label="Cari pinjaman" onkeydown={(event) => { if (event.key === 'Enter') { loanOffset = 0; loadLoans() } }} /><button class="secondary" onclick={() => { loanOffset = 0; loadLoans() }}>Cari</button></div>
-        <div class="table-wrap"><table><thead><tr><th>Platform</th><th>Lender</th><th>Borrower</th><th>ID pinjaman</th><th>Outstanding</th><th>KOL / DPD</th><th>Sumber</th><th>Aksi</th></tr></thead><tbody>{#each loans as loan}<tr><td>{loan.platform_name}</td><td>{loan.lender_name ?? '—'}</td><td>{loan.borrower_name ?? '—'}<small>{loan.borrower_ref ?? 'Tidak dapat dicocokkan'}</small></td><td>{loan.loan_id ?? '—'}</td><td>{loan.outstanding_amount == null ? 'N/A' : `Rp ${Number(loan.outstanding_amount).toLocaleString('id-ID')}`}</td><td>{loan.quality_code ?? '—'} / {loan.days_past_due ?? '—'}</td><td>{loan.source_file}<small>Baris {loan.source_row_no}</small></td><td><button class="secondary" onclick={() => showSource(loan)} disabled={busy}>Sumber</button> <button class="secondary" onclick={() => editLoan(loan)} disabled={busy}>Ubah</button> <button class="secondary" onclick={() => deleteLoan(loan)} disabled={busy}>Hapus</button></td></tr>{/each}</tbody></table></div>
-        <div class="pagination"><span>{loanTotal.toLocaleString('id-ID')} pinjaman</span><div><button class="secondary" disabled={loanOffset === 0} onclick={() => { loanOffset = Math.max(0, loanOffset - 50); loadLoans() }}>Sebelumnya</button><button class="secondary" disabled={loanOffset + 50 >= loanTotal} onclick={() => { loanOffset += 50; loadLoans() }}>Berikutnya</button></div></div>
-      </section>
     {:else if view === 'submissions'}
       <section class="analysis-section"><div class="section-heading"><div><h2>Submission sesi ini</h2><p>Menghapus submission hanya menghapus data dari sesi, bukan file sumber.</p></div></div>
         <div class="table-wrap"><table><thead><tr><th>File</th><th>Platform</th><th>Periode</th><th>Baris</th><th>Status</th><th>Diimpor</th><th></th></tr></thead><tbody>{#each submissions as item (item.submission_id)}<tr><td>{item.file_name}</td><td>{item.platform_name}</td><td>{item.reporting_period.slice(0,7)}</td><td>{item.accepted_rows.toLocaleString('id-ID')}</td><td>{item.status === 'committed' ? 'Aktif' : 'Digantikan'}</td><td>{new Date(item.created_at).toLocaleString('id-ID')}</td><td><button class="secondary" disabled={busy || item.status !== 'committed'} onclick={() => deleteSubmission(item)}>Hapus</button></td></tr>{/each}</tbody></table></div>
@@ -654,33 +588,6 @@
     {#if serviceError}<div class="alert">{serviceError}</div>{/if}
     <div class="table-wrap"><table><thead><tr><th>Platform / lender</th><th>Pinjaman</th><th>KOL / DPD</th><th>Outstanding</th><th>Sumber</th></tr></thead><tbody>{#each evidenceItems as item}<tr><td>{item.platform_name}<small>{item.lender_name ?? 'Tidak tersedia'}</small></td><td>{item.loan_id ?? item.contract_no ?? '—'}</td><td>{item.quality_code ?? '—'} / {item.days_past_due ?? '—'}</td><td>{item.outstanding_amount == null ? 'N/A' : `Rp ${Number(item.outstanding_amount).toLocaleString('id-ID')}`}</td><td>{item.source_file}<small>Baris {item.source_row_no}</small></td></tr>{/each}</tbody></table></div>
     <div class="pagination"><span>{evidenceTotal.toLocaleString('id-ID')} pinjaman</span><div><button class="secondary" disabled={evidenceOffset === 0} onclick={() => evidenceBorrower && showEvidence(evidenceBorrower, Math.max(0, evidenceOffset - 50))}>Sebelumnya</button><button class="secondary" disabled={evidenceOffset + 50 >= evidenceTotal} onclick={() => evidenceBorrower && showEvidence(evidenceBorrower, evidenceOffset + 50)}>Berikutnya</button></div></div><div class="confirm-actions"><button class="secondary" onclick={() => evidenceBorrower = null}>Tutup</button></div>
-  </dialog></div>
-{/if}
-
-{#if loanDialog}
-  <div class="modal-backdrop" role="presentation">
-    <dialog open class="confirm-modal" aria-labelledby="loan-title">
-      <h2 id="loan-title">{editingLoan ? 'Ubah pinjaman' : 'Tambah pinjaman'}</h2>
-      <p>Data berubah hanya pada sesi lokal. NIK kosong saat mengubah berarti identitas lama tetap digunakan.</p>
-      {#if serviceError}<div class="alert">{serviceError}</div>{/if}
-      <div class="loan-form">
-        <label>Submission<select bind:value={loanForm.submission_id} disabled={!!editingLoan}>{#each submissions.filter(item => item.status === 'committed') as item}<option value={item.submission_id}>{item.file_name} · {item.platform_name} · {item.reporting_period.slice(0,7)}</option>{/each}</select></label>
-        <label>Nama lender<input bind:value={loanForm.lender_name} /></label><label>Nama borrower<input bind:value={loanForm.borrower_name} /></label>
-        <label>NIK<input bind:value={loanForm.borrower_identity_no} inputmode="numeric" maxlength="16" /></label>
-        <label>ID pinjaman<input bind:value={loanForm.loan_id} /></label><label>Nomor kontrak<input bind:value={loanForm.contract_no} /></label>
-        <label>Credit grade<input bind:value={loanForm.credit_grade} /></label><label>DPD<input type="text" inputmode="numeric" bind:value={loanForm.days_past_due} /></label>
-        <label>Outstanding<input type="text" inputmode="decimal" bind:value={loanForm.outstanding_amount} /></label><label>KOL<select bind:value={loanForm.quality_code}><option value="">Tidak diketahui</option>{#each [1,2,3,4,5] as kol}<option value={String(kol)}>{kol}</option>{/each}</select></label>
-      </div>
-      <div class="confirm-actions"><button class="secondary" onclick={() => loanDialog = false} disabled={busy}>Batal</button><button class="primary" onclick={saveLoan} disabled={busy}>Simpan</button></div>
-    </dialog>
-  </div>
-{/if}
-
-{#if sourceDetail}
-  <div class="modal-backdrop" role="presentation"><dialog open class="confirm-modal evidence-modal" aria-labelledby="source-title">
-    <h2 id="source-title">Nilai sumber pinjaman</h2><p>{sourceDetail.loan.source_file}{sourceDetail.sheet_name ? ` · sheet ${sourceDetail.sheet_name}` : ''} · baris {sourceDetail.loan.source_row_no}. Nilai berikut berasal dari file saat impor; perubahan manual tidak mengubah file sumber.</p>
-    {#if sourceDetail.source_available}<div class="table-wrap"><table><thead><tr><th>Field kanonis</th><th>Nilai tersimpan</th></tr></thead><tbody>{#each Object.entries(sourceDetail.canonical_values) as [field, value]}<tr><td>{field}</td><td>{value ?? '—'}</td></tr>{/each}</tbody></table></div><details><summary>Semua kolom sumber ({sourceDetail.items.length})</summary><div class="table-wrap"><table><thead><tr><th>Kolom sumber</th><th>Nilai</th></tr></thead><tbody>{#each sourceDetail.items as item}<tr><td>{item[0]}</td><td>{item[1] ?? '—'}</td></tr>{/each}</tbody></table></div></details>{:else}<p>Pinjaman dibuat manual; tidak ada baris sumber.</p>{/if}
-    <div class="confirm-actions"><button class="secondary" onclick={() => sourceDetail = null}>Tutup</button></div>
   </dialog></div>
 {/if}
 

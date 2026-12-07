@@ -135,7 +135,6 @@ class DesktopCoreTests(unittest.TestCase):
             main.iter_source_rows(path)
 
     def test_selected_workbook_sheet_is_reviewed_imported_and_retained(self):
-        from uuid import UUID
         path = self.root / 'sheets.xlsx'
         book = Workbook()
         book.active.title = 'Outstanding'
@@ -153,9 +152,9 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertEqual(review['items'][0]['sheet_name'], 'Pilihan')
         result = main.imports_commit(main.CommitRequest(files=[{'path': str(path), 'platform_name': 'A', 'reporting_period': '2026-10-01', 'expected_sha256': candidate['sha256'], 'sheet_name': 'Pilihan'}]))
         self.assertEqual(result['committed'], 1)
-        sid = UUID(result['items'][0]['submission_id'])
-        self.assertEqual(main.loan_source(sid, 2)['sheet_name'], 'Pilihan')
-        self.assertEqual(main.list_loans(date(2026, 10, 1))['items'][0]['lender_name'], 'Dipilih')
+        sid = result['items'][0]['submission_id']
+        with main.database_connection() as db:
+            self.assertEqual(db.execute('SELECT lender_name FROM current_loans WHERE submission_id=?', [sid]).fetchone()[0], 'Dipilih')
         with self.assertRaisesRegex(ValueError, 'Hapus Buku'):
             main.iter_source_rows(path, 'Hapus Buku')
 
@@ -171,11 +170,11 @@ class DesktopCoreTests(unittest.TestCase):
         result = main.imports_commit(main.CommitRequest(files=[payload]))
         self.assertEqual(result['committed'], 1, result)
         self.assertEqual(main.dashboard_summary(date(2026, 10, 1))['platforms'][0]['outstanding_amount'], 500)
-        self.assertEqual(main.list_loans(date(2026, 10, 1))['total'], 2)
+        with main.database_connection() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM current_loans WHERE reporting_period=?', [date(2026, 10, 1)]).fetchone()[0], 2)
         history = main.list_submissions()['items']
         self.assertEqual(next(item for item in history if item['submission_id'] == sid)['status'], 'superseded')
         self.assertEqual(next(item for item in history if item['submission_id'] == result['items'][0]['submission_id'])['replaces_submission_id'], sid)
-        self.assertTrue(main.loan_source(UUID(sid), 2)['source_available'])
         self.assertTrue(first.exists())
         with self.assertRaises(HTTPException): main.delete_submission(UUID(sid))
 
@@ -216,10 +215,6 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertEqual(main.dashboard_summary(date(2026, 10, 1))['platforms'][0]['npf_gross_amount'], 100)
         self.assertEqual(main.list_submissions()['items'][0]['import_options']['header_row'], 3)
         self.assertEqual(main.list_submissions()['items'][0]['import_options']['column_mapping'], mapping)
-        source = main.loan_source(__import__('uuid').UUID(imported['items'][0]['submission_id']), 4)
-        self.assertEqual(source['canonical_values']['lender_name'], 'Lender')
-        self.assertEqual(source['canonical_values']['quality_code'], '3')
-        self.assertEqual(source['canonical_values']['outstanding_amount'], '100')
         with self.assertRaises(ValueError): main.map_columns(inspection['headers'], {'lender_name': 0, 'outstanding_amount': 0})
 
     def test_all_prd_outstanding_headers_are_recognized_for_mapping(self):
@@ -369,11 +364,13 @@ class DesktopCoreTests(unittest.TestCase):
         result = self.commit(path)
         submission_id = result['items'][0]['submission_id']
         self.assertEqual(main.list_submissions()['items'][0]['submission_id'], submission_id)
-        self.assertEqual(main.list_loans(date(2026, 10, 1))['total'], 1)
+        with main.database_connection() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM current_loans WHERE reporting_period=?', [date(2026, 10, 1)]).fetchone()[0], 1)
         from uuid import UUID
         main.delete_submission(UUID(submission_id))
         self.assertTrue(path.exists())
-        self.assertEqual(main.list_loans(date(2026, 10, 1))['total'], 0)
+        with main.database_connection() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM current_loans WHERE reporting_period=?', [date(2026, 10, 1)]).fetchone()[0], 0)
         self.assertEqual(main.dashboard_summary(date(2026, 10, 1))['platforms'], [])
         self.assertEqual(main.list_submissions()['items'], [])
 
@@ -406,41 +403,6 @@ class DesktopCoreTests(unittest.TestCase):
                 main.imports_sharepoint(main.SharePointRequest(url='https://tenant.sharepoint.com/link'))
         self.assertEqual(list(main.STAGING_DIR.iterdir()), [])
 
-    def test_loan_create_edit_delete_updates_summary_and_audit(self):
-        from uuid import UUID
-        path = self.create_csv('source.csv', [['Lender', '1234560101900001', '100', '1', '0']])
-        sid = self.commit(path)['items'][0]['submission_id']
-        payload = main.LoanInput(submission_id=sid, loan_id='manual', outstanding_amount='200', quality_code=3, days_past_due=91)
-        row_no = main.create_loan(payload)['source_row_no']
-        self.assertEqual(main.dashboard_summary(date(2026, 10, 1))['platforms'][0]['outstanding_amount'], 300)
-        updated = payload.model_copy(update={'outstanding_amount': main.Decimal('500'), 'quality_code': 2})
-        main.update_loan(UUID(sid), row_no, updated)
-        self.assertEqual(main.dashboard_summary(date(2026, 10, 1))['platforms'][0]['outstanding_amount'], 600)
-        main.delete_loan(UUID(sid), row_no)
-        self.assertEqual(main.dashboard_summary(date(2026, 10, 1))['platforms'][0]['outstanding_amount'], 100)
-        with main.database_connection() as db:
-            self.assertEqual(db.execute('SELECT accepted_rows FROM submissions WHERE submission_id=?', [sid]).fetchone()[0], 1)
-            events = {r[0] for r in db.execute('SELECT event_type FROM audit_events').fetchall()}
-        self.assertTrue({'loan_created', 'loan_updated', 'loan_deleted'} <= events)
-
-    def test_loan_changes_reject_invalid_input_and_preserve_existing_identity(self):
-        from uuid import UUID
-        from pydantic import ValidationError
-        path = self.create_csv('source.csv', [['Lender', '1234560101900001', '100', '1', '0']])
-        sid = self.commit(path)['items'][0]['submission_id']
-        with self.assertRaises(ValidationError):
-            main.LoanInput(submission_id=sid, loan_id='X', borrower_identity_no='123')
-        with self.assertRaises(ValidationError):
-            main.LoanInput(submission_id=sid, loan_id='X', days_past_due=-1)
-        with self.assertRaises(HTTPException):
-            main.create_loan(main.LoanInput(submission_id=sid, loan_id='  '))
-        with main.database_connection() as db:
-            before = db.execute('SELECT borrower_match_key FROM loans WHERE submission_id=?', [sid]).fetchone()[0]
-        main.update_loan(UUID(sid), 2, main.LoanInput(submission_id=sid, loan_id='edited'))
-        with main.database_connection() as db:
-            after = db.execute('SELECT borrower_match_key FROM loans WHERE submission_id=?', [sid]).fetchone()[0]
-        self.assertEqual(before, after)
-
     def test_manual_analysis_reuses_current_result_and_rejects_empty_period(self):
         with self.assertRaises(HTTPException):
             main.start_analysis(main.AnalysisRequest(reporting_period='2026-10-01'))
@@ -463,22 +425,6 @@ class DesktopCoreTests(unittest.TestCase):
         with main.database_connection() as db:
             summary = json.loads(db.execute('SELECT summary_json FROM analysis_runs WHERE run_id=?', [result['run_id']]).fetchone()[0])
         self.assertEqual([p['platform_name'] for p in summary], ['A'])
-
-    def test_analysis_keeps_old_input_evidence_and_marks_it_stale_after_edit(self):
-        from uuid import UUID
-        path = self.create_csv('history.csv', [['Lender', '1234560101900001', '100', '1', '0']])
-        sid = self.commit(path)['items'][0]['submission_id']
-        old_run = main.analysis_history(date(2026, 10, 1))['items'][0]['run_id']
-        before = main.analysis_detail(UUID(old_run))
-        self.assertEqual(before['inputs'][0]['mutation_seq'], 0)
-        main.update_loan(UUID(sid), 2, main.LoanInput(submission_id=sid, loan_id='edited', outstanding_amount='150'))
-        history = main.analysis_history(date(2026, 10, 1))['items']
-        self.assertEqual(next(item for item in history if item['run_id'] == old_run)['status'], 'stale')
-        current = next(item for item in history if item['status'] == 'completed')
-        after = main.analysis_detail(UUID(current['run_id']))
-        self.assertEqual(after['inputs'][0]['mutation_seq'], 1)
-        self.assertNotEqual(before['input_fingerprint'], after['input_fingerprint'])
-        self.assertEqual(main.analysis_detail(UUID(old_run))['inputs'][0]['file_name'], 'history.csv')
 
     def test_platform_scope_applies_to_all_analyses_and_export(self):
         from uuid import uuid4
@@ -611,28 +557,6 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertEqual(job['status'], 'completed')
         self.assertEqual(job['result']['committed'], 1)
 
-    def test_all_source_columns_are_retained_and_identity_is_masked(self):
-        from uuid import UUID
-        path = self.root / 'full.csv'
-        headers = ['Nama Pemberi Dana', 'Nomor Identitas Penerima Dana', 'Nominal Sisa Pendanaan Berjalan'] + [f'Kolom {i}' for i in range(4, 43)]
-        values = ['Lender', '1234560101900001', '100'] + [f'value{i}' for i in range(4, 43)] + ['extra']
-        with path.open('w', newline='', encoding='utf-8') as handle:
-            writer = csv.writer(handle)
-            writer.writerow(headers)
-            writer.writerow(values)
-        sid = self.commit(path)['items'][0]['submission_id']
-        source = main.loan_source(UUID(sid), 2)
-        self.assertTrue(source['source_available'])
-        self.assertEqual(len(source['items']), 43)
-        self.assertEqual(source['items'][1][1], '••••0001')
-        self.assertEqual(source['items'][42], ['Kolom 43', 'extra'])
-        self.assertNotIn('1234560101900001', str(source))
-        with main.database_connection() as db:
-            self.assertIn('1234560101900001', db.execute('SELECT source_values FROM loan_source_values').fetchone()[0])
-            self.assertIn('borrower_identity_no', db.execute('SELECT canonical_values FROM loan_source_values').fetchone()[0])
-        main.delete_loan(UUID(sid), 2)
-        with main.database_connection() as db:
-            self.assertEqual(db.execute('SELECT count(*) FROM loan_source_values').fetchone()[0], 0)
 
 
 if __name__ == '__main__':

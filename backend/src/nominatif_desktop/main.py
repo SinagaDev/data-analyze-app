@@ -127,11 +127,6 @@ def initialize_session() -> None:
                 source_file VARCHAR NOT NULL, reporting_period DATE NOT NULL,
                 PRIMARY KEY (submission_id, source_row_no)
             );
-            CREATE TABLE loan_source_values (
-                submission_id UUID NOT NULL, source_row_no UBIGINT NOT NULL, source_values JSON NOT NULL,
-                canonical_values JSON NOT NULL, sheet_name VARCHAR,
-                PRIMARY KEY (submission_id, source_row_no)
-            );
             CREATE VIEW current_loans AS SELECT l.* FROM loans l JOIN submissions s
                 ON s.submission_id=l.submission_id WHERE s.status='committed';
             CREATE TABLE analysis_runs (
@@ -386,31 +381,6 @@ class ValidationReportRequest(BaseModel):
     items: list[ValidationItem] = Field(min_length=1, max_length=2000)
 
 
-class LoanInput(BaseModel):
-    submission_id: uuid.UUID
-    lender_name: str | None = Field(default=None, max_length=300)
-    borrower_name: str | None = Field(default=None, max_length=300)
-    borrower_identity_no: str | None = Field(default=None, max_length=16)
-    loan_id: str | None = Field(default=None, max_length=200)
-    contract_no: str | None = Field(default=None, max_length=200)
-    credit_grade: str | None = Field(default=None, max_length=100)
-    days_past_due: int | None = Field(default=None, ge=0, le=2**63 - 1)
-    outstanding_amount: Decimal | None = Field(default=None, max_digits=24, decimal_places=2, allow_inf_nan=False)
-    quality_code: int | None = Field(default=None, ge=1, le=5)
-
-    @field_validator('lender_name', 'borrower_name', 'borrower_identity_no', 'loan_id', 'contract_no', 'credit_grade')
-    @classmethod
-    def strip_text(cls, value):
-        return value.strip() or None if value is not None else None
-
-    @field_validator('borrower_identity_no')
-    @classmethod
-    def valid_identity(cls, value):
-        if value and not borrower_identity_hash(value, None)[0]:
-            raise ValueError('NIK tidak valid.')
-        return value or None
-
-
 class CommitFile(CandidateMetadata):
     expected_sha256: str = Field(min_length=64, max_length=64)
     sheet_name: str | None = Field(default=None, max_length=255)
@@ -502,7 +472,6 @@ def delete_submission(submission_id: uuid.UUID):
         db.execute("BEGIN TRANSACTION")
         try:
             db.execute("DELETE FROM loans WHERE submission_id=?", [str(submission_id)])
-            db.execute("DELETE FROM loan_source_values WHERE submission_id=?", [str(submission_id)])
             db.execute("DELETE FROM submissions WHERE submission_id=?", [str(submission_id)])
             db.execute("UPDATE analysis_runs SET status='stale' WHERE reporting_period=? AND status='completed'", [period])
             db.execute("INSERT INTO audit_events VALUES (?, 'submission_deleted', ?, current_timestamp)",
@@ -515,132 +484,6 @@ def delete_submission(submission_id: uuid.UUID):
     if remaining:
         run_analysis(period)
     return {"status": "deleted"}
-
-
-@app.get("/api/v1/loans")
-def list_loans(reporting_period: date, search: str = "", limit: int = 50, offset: int = 0):
-    limit, offset = min(max(limit, 1), 200), max(offset, 0)
-    query = f"%{search.strip()[:100].lower()}%"
-    where = "reporting_period=? AND (lower(coalesce(borrower_name,'')) LIKE ? OR lower(coalesce(lender_name,'')) LIKE ? OR lower(coalesce(loan_id,'')) LIKE ? OR lower(platform_name) LIKE ?)"
-    params = [reporting_period, query, query, query, query]
-    with DB_LOCK, database_connection() as db:
-        total = db.execute(f"SELECT count(*) FROM current_loans WHERE {where}", params).fetchone()[0]
-        rows = db.execute(f"""SELECT platform_name, lender_name, borrower_name, borrower_ref, loan_id,
-            outstanding_amount, quality_code, days_past_due, source_file, source_row_no, submission_id, contract_no, credit_grade FROM current_loans WHERE {where}
-            ORDER BY platform_name, submission_id, source_row_no LIMIT ? OFFSET ?""", [*params, limit, offset]).fetchall()
-    return {"total": total, "items": [{"platform_name": r[0], "lender_name": r[1], "borrower_name": r[2],
-        "borrower_ref": r[3], "loan_id": r[4], "outstanding_amount": str(r[5]) if r[5] is not None else None,
-        "quality_code": r[6], "days_past_due": r[7], "source_file": r[8], "source_row_no": r[9],
-        "submission_id": str(r[10]), "contract_no": r[11], "credit_grade": r[12]} for r in rows]}
-
-
-@app.post("/api/v1/loans")
-def create_loan(payload: LoanInput):
-    if not (payload.loan_id or payload.contract_no):
-        raise HTTPException(422, "ID pinjaman atau nomor kontrak wajib diisi.")
-    sid = str(payload.submission_id)
-    with DB_LOCK, database_connection() as db:
-        submission = db.execute("SELECT platform_name, reporting_period FROM submissions WHERE status='committed' AND submission_id=?", [sid]).fetchone()
-        if not submission:
-            raise HTTPException(404, "Submission tidak ditemukan.")
-        key, ref = borrower_identity_hash(payload.borrower_identity_no, None)
-        db.execute("BEGIN TRANSACTION")
-        try:
-            row_no = db.execute("SELECT coalesce(max(source_row_no),0)+1 FROM loans WHERE submission_id=?", [sid]).fetchone()[0]
-            db.execute("INSERT INTO loans VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [sid, row_no, submission[0], payload.lender_name, key, ref, payload.borrower_name, payload.loan_id,
-                 payload.contract_no, payload.credit_grade, payload.days_past_due, payload.outstanding_amount,
-                 payload.quality_code, "Entri manual", submission[1]])
-            db.execute("UPDATE submissions SET source_rows=source_rows+1, accepted_rows=accepted_rows+1, mutation_seq=mutation_seq+1 WHERE submission_id=?", [sid])
-            db.execute("UPDATE analysis_runs SET status='stale' WHERE reporting_period=? AND status='completed'", [submission[1]])
-            db.execute("INSERT INTO audit_events VALUES (?, 'loan_created', ?, current_timestamp)",
-                       [str(uuid.uuid4()), json.dumps({"submission_id": sid, "row": row_no})])
-            db.execute("COMMIT")
-        except Exception:
-            db.execute("ROLLBACK")
-            raise
-    run_analysis(submission[1])
-    return {"submission_id": sid, "source_row_no": row_no}
-
-
-@app.put("/api/v1/loans/{submission_id}/{row_no}")
-def update_loan(submission_id: uuid.UUID, row_no: int, payload: LoanInput):
-    if submission_id != payload.submission_id or not (payload.loan_id or payload.contract_no):
-        raise HTTPException(422, "Submission harus sesuai dan ID pinjaman atau nomor kontrak wajib diisi.")
-    sid = str(submission_id)
-    with DB_LOCK, database_connection() as db:
-        existing = db.execute("SELECT reporting_period FROM current_loans WHERE submission_id=? AND source_row_no=?", [sid, row_no]).fetchone()
-        if not existing:
-            raise HTTPException(404, "Pinjaman tidak ditemukan.")
-        db.execute("BEGIN TRANSACTION")
-        try:
-            db.execute("""UPDATE loans SET lender_name=?, borrower_name=?, loan_id=?, contract_no=?, credit_grade=?,
-                days_past_due=?, outstanding_amount=?, quality_code=? WHERE submission_id=? AND source_row_no=?""",
-                [payload.lender_name, payload.borrower_name, payload.loan_id, payload.contract_no, payload.credit_grade,
-                 payload.days_past_due, payload.outstanding_amount, payload.quality_code, sid, row_no])
-            if payload.borrower_identity_no:
-                key, ref = borrower_identity_hash(payload.borrower_identity_no, None)
-                db.execute("UPDATE loans SET borrower_match_key=?, borrower_ref=? WHERE submission_id=? AND source_row_no=?", [key, ref, sid, row_no])
-            db.execute("UPDATE submissions SET mutation_seq=mutation_seq+1 WHERE submission_id=?", [sid])
-            db.execute("UPDATE analysis_runs SET status='stale' WHERE reporting_period=? AND status='completed'", [existing[0]])
-            db.execute("INSERT INTO audit_events VALUES (?, 'loan_updated', ?, current_timestamp)",
-                       [str(uuid.uuid4()), json.dumps({"submission_id": sid, "row": row_no})])
-            db.execute("COMMIT")
-        except Exception:
-            db.execute("ROLLBACK")
-            raise
-    run_analysis(existing[0])
-    return {"status": "updated"}
-
-
-@app.delete("/api/v1/loans/{submission_id}/{row_no}")
-def delete_loan(submission_id: uuid.UUID, row_no: int):
-    sid = str(submission_id)
-    with DB_LOCK, database_connection() as db:
-        existing = db.execute("SELECT reporting_period FROM current_loans WHERE submission_id=? AND source_row_no=?", [sid, row_no]).fetchone()
-        if not existing:
-            raise HTTPException(404, "Pinjaman tidak ditemukan.")
-        db.execute("BEGIN TRANSACTION")
-        try:
-            db.execute("DELETE FROM loans WHERE submission_id=? AND source_row_no=?", [sid, row_no])
-            db.execute("DELETE FROM loan_source_values WHERE submission_id=? AND source_row_no=?", [sid, row_no])
-            db.execute("UPDATE submissions SET accepted_rows=greatest(accepted_rows-1, 0), mutation_seq=mutation_seq+1 WHERE submission_id=?", [sid])
-            db.execute("UPDATE analysis_runs SET status='stale' WHERE reporting_period=? AND status='completed'", [existing[0]])
-            db.execute("INSERT INTO audit_events VALUES (?, 'loan_deleted', ?, current_timestamp)",
-                       [str(uuid.uuid4()), json.dumps({"submission_id": sid, "row": row_no})])
-            db.execute("COMMIT")
-        except Exception:
-            db.execute("ROLLBACK")
-            raise
-    run_analysis(existing[0])
-    return {"status": "deleted"}
-
-
-@app.get("/api/v1/loans/{submission_id}/{row_no}/source")
-def loan_source(submission_id: uuid.UUID, row_no: int):
-    with DB_LOCK, database_connection() as db:
-        exists = db.execute("SELECT 1 FROM loans WHERE submission_id=? AND source_row_no=?", [str(submission_id), row_no]).fetchone()
-        if not exists:
-            raise HTTPException(404, "Pinjaman tidak ditemukan.")
-        row = db.execute("SELECT source_values, canonical_values, sheet_name FROM loan_source_values WHERE submission_id=? AND source_row_no=?", [str(submission_id), row_no]).fetchone()
-    values = json.loads(row[0]) if row else []
-    canonical_values = json.loads(row[1]) if row else {}
-    for field, value in canonical_values.items():
-        if value is None:
-            continue
-        if 'identity' in field or field.endswith('_nik'):
-            canonical_values[field] = f"••••{value[-4:]}" if len(value) >= 4 else '••••'
-        else:
-            canonical_values[field] = re.sub(r'(?<!\d)\d{16}(?!\d)', lambda match: '••••' + match.group()[-4:], value)
-    for entry in values:
-        if entry[1] is None:
-            continue
-        if 'identitas' in entry[0].casefold() or re.search(r'\bnik\b', entry[0], re.IGNORECASE):
-            entry[1] = f"••••{entry[1][-4:]}" if len(entry[1]) >= 4 else '••••'
-        else:
-            entry[1] = re.sub(r'(?<!\d)\d{16}(?!\d)', lambda match: '••••' + match.group()[-4:], entry[1])
-    return {"items": values, "canonical_values": canonical_values,
-            "source_available": bool(row), "sheet_name": row[2] if row else None}
 
 
 @app.post("/api/v1/imports/discover")
@@ -1085,20 +928,13 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                     source_rows = 0
                     null_marker = f"__NULL_{uuid.uuid4().hex}__"
                     staged_path = None
-                    values_path = None
                     try:
                         with ExitStack() as stack:
                             staged = stack.enter_context(tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=STAGING_DIR, delete=False))
                             staged_path = Path(staged.name)
-                            values_file = stack.enter_context(tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=STAGING_DIR, delete=False))
-                            values_path = Path(values_file.name)
                             csv_writer = csv.writer(staged, lineterminator="\n")
-                            values_writer = csv.writer(values_file, lineterminator="\n")
                             def write_row(row):
                                 csv_writer.writerow([null_marker if value is None else value for value in row])
-                            def write_source_row(row_no, source_values, canonical_values):
-                                values_writer.writerow([submission_id, row_no, json.dumps(source_values, ensure_ascii=False),
-                                                        json.dumps(canonical_values, ensure_ascii=False), source_sheet or ''])
                             for row_no, values in rows:
                                 if cancel and row_no % 1000 == 0 and cancel.is_set():
                                     raise ImportCancelled()
@@ -1121,23 +957,12 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                                 write_row((submission_id, row_no, meta.platform_name.strip(), val("lender_id"), val("lender_identity_no"), val("lender_name"),
                                     match_key, borrower_ref, val("borrower_name"), val("loan_id"), val("contract_no"),
                                     val("credit_grade"), dpd, amount, kol, source.name, meta.reporting_period))
-                                source_values = [[str(headers[i]) if i < len(headers) and headers[i] else f"Kolom {i + 1}",
-                                                  str(values[i]) if i < len(values) and values[i] is not None else None]
-                                                 for i in range(max(len(headers), len(values)))]
-                                canonical_values = {
-                                    field: str(values[column]).strip() if column < len(values) and values[column] not in (None, "") else None
-                                    for field, column in mapping.items()
-                                }
-                                write_source_row(row_no, source_values, canonical_values)
                                 count += 1
                         if count:
                             db.execute(f"COPY loans FROM ? (FORMAT CSV, AUTO_DETECT false, HEADER false, ESCAPE '\"', NULL '{null_marker}')", [str(staged_path)])
-                            db.execute("COPY loan_source_values FROM ? (FORMAT CSV, AUTO_DETECT false, HEADER false, ESCAPE '\"')", [str(values_path)])
                     finally:
                         if staged_path is not None:
                             staged_path.unlink(missing_ok=True)
-                        if values_path is not None:
-                            values_path.unlink(missing_ok=True)
                     stat_after = source.stat()
                     if (stat_before.st_size, stat_before.st_mtime_ns) != (stat_after.st_size, stat_after.st_mtime_ns):
                         raise ValueError("File berubah saat proses impor. Pindai ulang file sebelum melanjutkan.")
