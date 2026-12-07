@@ -10,7 +10,7 @@ export type Candidate = {
   status: 'ready' | 'duplicate' | 'unsupported' | 'skipped' | 'error'
   message: string | null
   period_hint: string | null
-  platform_hint: string | null
+  lender_hint: string | null
   reporting_period?: string
   platform_name?: string
   sheets?: string[]

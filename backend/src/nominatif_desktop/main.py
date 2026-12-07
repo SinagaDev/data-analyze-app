@@ -188,7 +188,7 @@ def safe_candidate(path_text: str) -> dict[str, Any]:
     item: dict[str, Any] = {
         "path": str(path), "relative_path": path.name, "file_name": path.name,
         "size_bytes": 0, "sha256": None, "status": "error", "message": None,
-        "period_hint": None, "platform_hint": None,
+        "period_hint": None, "lender_hint": None,
     }
     try:
         if path.name in TEMP_NAMES or path.name.startswith("~$") or path.name.startswith("."):
@@ -208,8 +208,8 @@ def safe_candidate(path_text: str) -> dict[str, Any]:
         else:
             if path.suffix.lower() == ".xlsx":
                 validate_xlsx_container(path)
-            code, period = filename_hint(path.name)
-            item.update(status="ready", platform_hint=code, period_hint=period)
+            lender_code, period = filename_hint(path.name)
+            item.update(status="ready", lender_hint=lender_code, period_hint=period)
             stat_before = path.stat()
             item["sha256"] = sha256_file(path)
             stat_after = path.stat()
@@ -242,7 +242,7 @@ def discover_paths(paths: list[str]) -> tuple[list[dict[str, Any]], int, int]:
                     found.append({"path": error.filename or str(root), "relative_path": Path(error.filename or str(root)).name,
                                   "file_name": Path(error.filename or str(root)).name, "size_bytes": 0, "sha256": None,
                                   "status": "error", "message": "Folder tidak dapat dibaca", "period_hint": None,
-                                  "platform_hint": None})
+                                  "lender_hint": None})
                     skipped += 1
 
                 for current, directories, files in os.walk(root, followlinks=False, onerror=inaccessible):
@@ -254,7 +254,7 @@ def discover_paths(paths: list[str]) -> tuple[list[dict[str, Any]], int, int]:
                             found.append({"path": str(child), "relative_path": str(child.relative_to(root)), "file_name": name,
                                           "size_bytes": 0, "sha256": None, "status": "skipped",
                                           "message": "Folder tersembunyi atau tautan simbolik dilewati",
-                                          "period_hint": None, "platform_hint": None})
+                                          "period_hint": None, "lender_hint": None})
                             skipped += 1
                         else:
                             retained.append(name)
@@ -284,7 +284,7 @@ def discover_paths(paths: list[str]) -> tuple[list[dict[str, Any]], int, int]:
         except OSError:
             found.append({"path": raw, "relative_path": Path(raw).name, "file_name": Path(raw).name, "size_bytes": 0,
                           "sha256": None, "status": "error", "message": "Folder tidak dapat diperiksa",
-                          "period_hint": None, "platform_hint": None})
+                          "period_hint": None, "lender_hint": None})
             skipped += 1
     hashes: set[str] = set()
     for item in found:
@@ -516,11 +516,11 @@ def imports_discover(payload: DiscoverRequest):
                 item["status"] = "duplicate"
                 item["message"] = "Isi file sama dengan submission sesi ini" if duplicate else "Isi file sama dengan kandidat lain dalam batch"
             else:
-                item["message"] = "Siap diperiksa" if item["period_hint"] and item["platform_hint"] else "Perlu memilih platform dan periode"
+                item["message"] = "Periode terdeteksi; pilih platform" if item["period_hint"] else "Perlu memilih platform dan periode"
             db.execute("""INSERT INTO source_files VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, current_timestamp)
                          ON CONFLICT(file_id) DO NOTHING""", [str(uuid.uuid4()), item["path"], item["relative_path"],
                          item["file_name"], item["size_bytes"], item["sha256"] or "", item["status"],
-                         item["period_hint"], item["platform_hint"]])
+                         item["period_hint"], None])
     return {"items": items, "scanned_directories": directories, "skipped": skipped}
 
 

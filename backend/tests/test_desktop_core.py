@@ -38,6 +38,19 @@ class DesktopCoreTests(unittest.TestCase):
         return main.imports_commit(main.CommitRequest(files=[{'path': str(path), 'platform_name': platform,
             'reporting_period': '2026-10-01', 'expected_sha256': main.safe_candidate(str(path))['sha256']}]))
 
+    def test_discovery_parses_period_and_keeps_lender_code_out_of_platform(self):
+        path = self.create_csv('820043_Oct26_OS_1.csv', [['Lender', '1234560101900001', '100', '1', '0']])
+
+        candidate = main.imports_discover(main.DiscoverRequest(paths=[str(path)]))['items'][0]
+
+        self.assertEqual(candidate['period_hint'], '2026-10-01')
+        self.assertEqual(candidate['lender_hint'], '820043')
+        self.assertNotIn('platform_hint', candidate)
+        self.assertEqual(candidate['message'], 'Periode terdeteksi; pilih platform')
+        with main.database_connection() as db:
+            platform_name = db.execute('SELECT platform_name FROM source_files WHERE file_name=?', [path.name]).fetchone()[0]
+        self.assertIsNone(platform_name)
+
     def insert_loans(self, rows):
         from uuid import uuid4
         with main.database_connection() as db:
