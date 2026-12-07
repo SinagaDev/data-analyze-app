@@ -23,7 +23,7 @@ for artifact_dir, target, pattern in (
     signature_path = Path(f"{bundle}.sig")
     if not signature_path.is_file():
         raise SystemExit(f"Missing signature for {target}: {signature_path}")
-    asset = quote(bundle.name, safe="-_.")
+    asset = quote(bundle.name.replace(" ", "."), safe="-_.")
     platforms[target] = {
         "url": f"https://github.com/{repository}/releases/download/{tag}/{asset}",
         "signature": signature_path.read_text(encoding="utf-8").strip(),
