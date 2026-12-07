@@ -1150,35 +1150,61 @@ def dashboard_summary(reporting_period: date, platforms_json: str = ""):
             count(*) FILTER (WHERE outstanding_amount < 0) AS negative_amount
             FROM current_loans WHERE reporting_period = ? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
             GROUP BY platform_name ORDER BY platform_name""", [reporting_period, bool(names), names]).fetchall()
+        quality_rows = db.execute("""SELECT platform_name, quality_code, sum(outstanding_amount)
+            FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
+              AND outstanding_amount>=0 AND quality_code IN (1,2,3,4,5)
+            GROUP BY platform_name, quality_code""", [reporting_period, bool(names), names]).fetchall()
+        dpd_rows = db.execute("""SELECT platform_name,
+                CASE WHEN days_past_due=0 THEN '0' WHEN days_past_due BETWEEN 1 AND 30 THEN '1–30'
+                     WHEN days_past_due BETWEEN 31 AND 60 THEN '31–60' WHEN days_past_due BETWEEN 61 AND 90 THEN '61–90'
+                     WHEN days_past_due>90 THEN '>90' END AS bucket, sum(outstanding_amount)
+            FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
+              AND outstanding_amount>=0 AND days_past_due>=0
+            GROUP BY platform_name, bucket""", [reporting_period, bool(names), names]).fetchall()
+    quality_by_platform: dict[str, list[dict[str, Any]]] = {}
+    for platform_name, code, amount in quality_rows:
+        quality_by_platform.setdefault(platform_name, []).append({"label": str(code), "outstanding_amount": float(amount or 0)})
+    dpd_by_platform: dict[str, list[dict[str, Any]]] = {}
+    for platform_name, bucket, amount in dpd_rows:
+        if bucket:
+            dpd_by_platform.setdefault(platform_name, []).append({"bucket": bucket, "outstanding_amount": float(amount or 0)})
+    dpd_order = {"0": 0, "1–30": 1, "31–60": 2, "61–90": 3, ">90": 4}
     platforms = []
     for name, count, outstanding, twp90, npf, valid_kol, missing_dpd, missing_kol, missing_amount, negative_amount in rows:
         platforms.append({"platform_name": name, "loan_rows": count, "outstanding_amount": float(outstanding) if outstanding is not None else None,
             "twp90_amount": float(twp90) if twp90 is not None else None, "twp90_percent": float(twp90 / outstanding * 100) if outstanding and twp90 is not None else None,
             "npf_gross_amount": float(npf) if npf is not None else None, "npf_valid_outstanding": float(valid_kol) if valid_kol is not None else None,
             "npf_gross_percent": float(npf / valid_kol * 100) if valid_kol else None,
+            "quality_codes": quality_by_platform.get(name, []),
+            "dpd_buckets": sorted(dpd_by_platform.get(name, []), key=lambda item: dpd_order[item["bucket"]]),
             "missing_dpd_rows": missing_dpd, "missing_kol_rows": missing_kol,
             "missing_amount_rows": missing_amount, "negative_amount_rows": negative_amount})
     return {"reporting_period": reporting_period.isoformat(), "platforms": platforms}
 
 
 @app.get("/api/v1/dashboard/borrower-exposures")
-def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0, search: str = "", criterion: str = "all", platforms_json: str = ""):
+def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0, search: str = "", criterion: str = "all", criteria_json: str = "", platforms_json: str = ""):
     names = selected_platforms(platforms_json)
     limit = min(max(limit, 1), 200)
     criteria = {
         "platforms_gt3": "b.positive_platforms>3",
         "outstanding_gt_100m": "b.total_amount>100000000",
         "kol_3_5": "b.has_bad_kol",
-        "quality_different": "k.code_count>1",
+        "quality_different": "(b.within_difference OR (b.quality_platforms>1 AND k.code_count>1))",
         "within_platform_difference": "b.within_difference",
         "across_platform_difference": "b.quality_platforms>1 AND k.code_count>1",
     }
     predicates = []
-    params: list[Any] = [reporting_period, bool(names), names, reporting_period, bool(names), names]
-    if criterion in criteria:
-        predicates.append(criteria[criterion])
-    elif criterion != "all":
+    base_params: list[Any] = [reporting_period, bool(names), names, reporting_period, bool(names), names]
+    params = list(base_params)
+    try:
+        selected_criteria = json.loads(criteria_json) if criteria_json else ([] if criterion == "all" else [criterion])
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="Filter borrower tidak valid.")
+    if not isinstance(selected_criteria, list) or len(selected_criteria) > len(criteria) or any(not isinstance(item, str) or item not in criteria for item in selected_criteria):
         raise HTTPException(status_code=422, detail="Filter borrower tidak dikenal.")
+    if selected_criteria:
+        predicates.append("(" + " OR ".join(criteria[item] for item in dict.fromkeys(selected_criteria)) + ")")
     query = search.strip().casefold()[:100]
     if query:
         predicates.append("(lower(coalesce(b.borrower_name,'')) LIKE ? OR lower(coalesce(b.borrower_ref,'')) LIKE ? OR EXISTS (SELECT 1 FROM current_loans x WHERE x.borrower_match_key=b.match_key AND x.reporting_period=? AND (NOT ? OR x.platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND lower(x.platform_name) LIKE ?))")
@@ -1209,6 +1235,7 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
             k.code_count, b.platforms, b.borrower_ref, b.within_difference, b.quality_platforms FROM borrower_summary b JOIN distinct_kols k USING(match_key)
         WHERE (b.positive_platforms>3 OR b.total_amount>100000000 OR b.has_bad_kol OR (b.per_platform_kol_count>0 AND k.code_count>1))"""
         filtered_query = base_query + filter_sql
+        matched_total = db.execute(f"SELECT count(*) FROM ({base_query}) q", base_params).fetchone()[0]
         total = db.execute(f"SELECT count(*) FROM ({filtered_query}) q", params).fetchone()[0]
         rows = db.execute(filtered_query + " ORDER BY b.total_amount DESC, b.match_key LIMIT ? OFFSET ?",
                           [*params, limit, offset]).fetchall()
@@ -1230,7 +1257,7 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
                                "within_platform_difference": within_difference,
                                "across_platform_difference": across_difference},
             "platforms": platform_items})
-    return {"reporting_period": reporting_period.isoformat(), "items": items, "total": total,
+    return {"reporting_period": reporting_period.isoformat(), "items": items, "total": total, "matched_total": matched_total,
             "missing_identity_rows": missing_identity_rows, "status": "complete"}
 
 
