@@ -1,6 +1,6 @@
 [package]
 name = "nominatif-analyst-desktop"
-version = "0.1.12"
+version = "0.1.13"
 description = "Nominatif Analyst Desktop"
 authors = ["Nominatif Analyst"]
 edition = "2021"
@@ -22,3 +22,5 @@ tauri-plugin-shell = "2"
 tokio = { version = "1", features = ["sync", "time"] }
 getrandom = "0.3"
 fs2 = "0.4"
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"

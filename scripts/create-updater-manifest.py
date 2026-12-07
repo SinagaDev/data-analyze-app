@@ -1,0 +1,33 @@
+import json
+import os
+import sys
+from pathlib import Path
+from urllib.parse import quote
+
+
+root = Path(sys.argv[1])
+tag = sys.argv[2]
+repository = sys.argv[3]
+version = tag.removeprefix("v")
+platforms = {}
+
+for artifact_dir, target, pattern in (
+    ("macos-arm64", "darwin-aarch64", "*.app.tar.gz"),
+    ("macos-x64", "darwin-x86_64", "*.app.tar.gz"),
+    ("windows-x64", "windows-x86_64", "*.nsis.zip"),
+):
+    bundles = list((root / artifact_dir).rglob(pattern))
+    if len(bundles) != 1:
+        raise SystemExit(f"Expected one updater bundle for {target}; found {len(bundles)}")
+    bundle = bundles[0]
+    signature_path = Path(f"{bundle}.sig")
+    if not signature_path.is_file():
+        raise SystemExit(f"Missing signature for {target}: {signature_path}")
+    asset = quote(bundle.name, safe="-_.")
+    platforms[target] = {
+        "url": f"https://github.com/{repository}/releases/download/{tag}/{asset}",
+        "signature": signature_path.read_text(encoding="utf-8").strip(),
+    }
+
+manifest = {"version": version, "notes": f"Nominatif Analyst {version}", "platforms": platforms}
+(root / "latest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

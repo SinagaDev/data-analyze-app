@@ -4,10 +4,15 @@
   import { listen } from '@tauri-apps/api/event'
   import { invoke } from '@tauri-apps/api/core'
   import { ask } from '@tauri-apps/plugin-dialog'
+  import { check } from '@tauri-apps/plugin-updater'
+  import { relaunch } from '@tauri-apps/plugin-process'
   import { api, selectExportDestination, selectImportSource, type Candidate } from './lib/desktop'
 
   let serviceReady = false
   let serviceError = ''
+  let updateStatus: 'checking' | 'installing' | 'error' | 'ready' = 'checking'
+  let updateProgress = ''
+  let updateError = ''
   let candidates: Candidate[] = []
   let reviewOpen = false
   let reviewRows: { path: string; file_name: string; sheet_name?: string | null; header_row?: number; mapping?: { field: string; column: string; index: number }[]; unmapped_columns?: string[]; valid: boolean; source_rows: number; accepted_rows: number; skipped_rows: number; warning_count: number; warnings: { row: number; field: string; reason: string }[]; errors: string[] }[] = []
@@ -159,6 +164,34 @@
     finally { exitPromptOpen = false }
   }
 
+  async function checkForUpdates() {
+    updateStatus = 'checking'
+    updateError = ''
+    updateProgress = ''
+    try {
+      if (import.meta.env.DEV) {
+        updateStatus = 'ready'
+        return
+      }
+      const update = await check({ timeout: 15000 })
+      if (update) {
+        updateStatus = 'installing'
+        updateProgress = `Mengunduh versi ${update.version}`
+        await update.downloadAndInstall(event => {
+          if (event.event === 'Progress') updateProgress = `Mengunduh versi ${update.version} · ${(event.data.chunkLength / 1024 / 1024).toFixed(1)} MB`
+          if (event.event === 'Finished') updateProgress = 'Pembaruan siap dipasang'
+        })
+        updateProgress = 'Memulai ulang aplikasi'
+        await relaunch()
+        return
+      }
+      updateStatus = 'ready'
+    } catch (error) {
+      updateError = error instanceof Error ? error.message : 'Pembaruan tidak dapat diperiksa.'
+      updateStatus = 'error'
+    }
+  }
+
   onMount(() => {
     let unlisten: (() => void) | undefined
     let unlistenExit: (() => void) | undefined
@@ -170,6 +203,8 @@
     void listen('app-exit-requested', () => { void requestClose() }).then(stop => { unlistenExit = stop }).catch(error => { serviceError = String(error) })
     void (async () => {
       try {
+        await checkForUpdates()
+        if (updateStatus !== 'ready') return
         const state = await api<{ status: string; storage: typeof storage }>('/session/status')
         serviceReady = state.status === 'ready'
         storage = state.storage
@@ -487,6 +522,18 @@
 
 <svelte:head><title>Nominatif Analyst</title></svelte:head>
 
+{#if updateStatus !== 'ready'}
+  <main class="update-gate" aria-live="polite">
+    <div class="eyebrow">NOMINATIF ANALYST / PEMBARUAN</div>
+    {#if updateStatus === 'checking'}
+      <h1>Memeriksa pembaruan</h1><p>Aplikasi memeriksa versi terbaru sebelum dibuka</p>
+    {:else if updateStatus === 'installing'}
+      <h1>Memasang pembaruan</h1><p>{updateProgress || 'Mengunduh dan memasang versi terbaru'}</p>
+    {:else}
+      <h1>Pemeriksaan pembaruan gagal</h1><p>{updateError}</p><p>Aplikasi tetap terkunci sampai status pembaruan dapat dipastikan</p><button class="primary" onclick={checkForUpdates}>Coba lagi</button>
+    {/if}
+  </main>
+{:else}
 <div class="shell">
   <aside class="rail">
     <div class="brand-mark">NA</div>
@@ -634,4 +681,5 @@
     {#if mappingHeaders.length}<div class="table-wrap"><table><thead><tr><th>Field</th><th>Kolom sumber</th></tr></thead><tbody>{#each Object.entries(mappingFields) as [field, label]}<tr><td>{label}{['lender_name','borrower_identity_no','outstanding_amount'].includes(field) ? ' *' : ''}</td><td><select class="meta-input" bind:value={mappingDraft[field]}><option value="-1">Tidak dipetakan</option>{#each mappingHeaders as header, index}<option value={String(index)}>{index + 1}. {header || '(kosong)'}</option>{/each}</select></td></tr>{/each}</tbody></table></div>{/if}
     <div class="confirm-actions"><button class="secondary" onclick={() => mappingItem = null}>Batal</button><button class="primary" onclick={saveMapping} disabled={!mappingHeaders.length}>Gunakan pemetaan</button></div>
   </dialog></div>
+{/if}
 {/if}

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Nominatif Analyst",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "identifier": "com.bagasta.nominatif-analyst",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -26,6 +26,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": "all",
     "externalBin": [
       "binaries/nominatif-desktop-service"
@@ -39,6 +40,12 @@
     ]
   },
   "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY0MDU4OTc5QTQ0MTQ0NTYKUldSV1JFR2tlWWtGOUkwamFyckZKa3RpbzZRelpURGdTVU5LblA5ZFpJZzNNbU9SRHBjNTNvU0gK",
+      "endpoints": [
+        "https://github.com/SinagaDev/data-analyze-app/releases/latest/download/latest.json"
+      ]
+    },
     "shell": {
       "open": false
     }
