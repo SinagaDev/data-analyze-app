@@ -295,14 +295,15 @@
     const criteria = [...borrowerCriteria]
     try {
       const period = `reporting_period=${month}-01`
-      const all = await api<Summary>(`/dashboard/summary?${period}`)
       const scope = `&platforms_json=${encodeURIComponent(JSON.stringify(scopeSelection))}`
-      const [summary, lenderResult, borrowerResult, history] = await Promise.all([
-        scopeSelection.length ? api<Summary>(`/dashboard/summary?${period}${scope}`) : Promise.resolve(all),
+      const [all, scopedSummary, lenderResult, borrowerResult, history] = await Promise.all([
+        api<Summary>(`/dashboard/summary?${period}`),
+        scopeSelection.length ? api<Summary>(`/dashboard/summary?${period}${scope}`) : Promise.resolve(null),
         api<{ display_items: Lender[]; coverage: typeof lenderCoverage }>(`/dashboard/lender-kol-distribution?${period}${scope}`),
         loadBorrowers(month, scopeSelection, offset, search, criteria),
         api<{ items: { run_id: string; status: string; started_at: string | null; completed_at: string | null }[] }>(`/analysis-runs?${period}${scope}`),
       ])
+      const summary = scopedSummary ?? all
       if (request !== dashboardRequest) return
       availablePlatforms = all.platforms.map(item => item.platform_name)
       allDashboard = all
@@ -475,8 +476,7 @@
         method: 'POST', body: JSON.stringify({ paths }),
       })
       await loadSubmissions()
-      candidates = result.items
-      candidates = candidates.map(item => ({ ...item, reporting_period: monthValue(item.period_hint), platform_name: '' }))
+      candidates = result.items.map(item => ({ ...item, reporting_period: monthValue(item.period_hint), platform_name: '' }))
       selected = new Set(result.items.filter(item => item.status === 'ready').map(item => item.path))
       statusMessage = `${result.items.length} file ditemukan · ${result.scanned_directories} folder diperiksa · ${result.skipped} dilewati.`
     } catch (error) {
@@ -657,6 +657,8 @@
       {@const matrixNpfValid = matrixQualityRows.reduce((sum, row) => sum + row.outstanding_amount, 0)}
       {@const matrixTwp90 = matrixDpdRows.filter(row => row.bucket === '>90').reduce((sum, row) => sum + row.outstanding_amount, 0)}
       {@const matrixLabel = dashboardMatrixPlatforms.length === 1 ? dashboardMatrixPlatforms[0] : `${dashboardMatrixPlatforms.length} platform dipilih`}
+      {@const matrixDpdTotals = matrixDpdRows.reduce<Record<string, number>>((acc, row) => { acc[row.bucket] = (acc[row.bucket] ?? 0) + row.outstanding_amount; return acc }, {})}
+      {@const matrixQualityTotals = matrixQualityRows.reduce<Record<string, number>>((acc, row) => { acc[row.label] = (acc[row.label] ?? 0) + row.outstanding_amount; return acc }, {})}
       {@const headToHeadRows = [
         { code: '1', name: 'Lancar', bucket: '0', twpCriteria: 'Tepat Waktu (0 Hari)', npfCriteria: 'Kol 1 (Lancar) (Tepat Waktu (0 Hari))' },
         { code: '2', name: 'Dalam Perhatian Khusus (DPK)', bucket: '1–30', twpCriteria: '1–30 Hari Kalender', npfCriteria: 'Kol 2 (Dalam Perhatian Khusus) (1–90 Hari Kalender)' },
@@ -695,7 +697,7 @@
           <details class="matrix-platform-picker"><summary><span>Pilih platform</span><b>{matrixLabel || 'Belum dipilih'}</b></summary><div class="matrix-platform-options">{#each allDashboard?.platforms.filter(platform => platform.loan_rows > 0) ?? [] as platform}<label><input type="checkbox" checked={dashboardMatrixPlatforms.includes(platform.platform_name)} disabled={dashboardMatrixPlatforms.length === 1 && dashboardMatrixPlatforms.includes(platform.platform_name)} onchange={(event) => { dashboardMatrixPlatforms = event.currentTarget.checked ? [...dashboardMatrixPlatforms, platform.platform_name] : dashboardMatrixPlatforms.filter(name => name !== platform.platform_name) }} />{platform.platform_name}</label>{/each}</div></details>
         </div>
         <div class="table-wrap matrix-scroll"><table class="head-to-head-table"><thead><tr><th rowspan="2">Tingkat Kualitas</th><th colspan="3" class="twp-group">TWP 90</th><th colspan="3" class="npf-group">NPF</th></tr><tr><th class="twp-sub">Kriteria Hari</th><th class="twp-sub text-right">Outstanding (Rp)</th><th class="twp-sub text-right">Rasio (%)</th><th class="npf-sub">Kolektibilitas &amp; Hari</th><th class="npf-sub text-right">Outstanding (Rp)</th><th class="npf-sub text-right">Rasio (%)</th></tr></thead><tbody>
-          {#each headToHeadRows as item}<tr><th>{item.code}. {item.name}</th><td>{item.twpCriteria}</td><td class="text-right">{money(matrixDpdRows.filter(row => row.bucket === item.bucket).reduce((sum, row) => sum + row.outstanding_amount, 0))}</td><td class="text-right">{matrixOutstanding ? `${(matrixDpdRows.filter(row => row.bucket === item.bucket).reduce((sum, row) => sum + row.outstanding_amount, 0) * 100 / matrixOutstanding).toFixed(2)}%` : '—'}</td><td>{item.npfCriteria}</td><td class="text-right">{money(matrixQualityRows.filter(row => row.label === item.code).reduce((sum, row) => sum + row.outstanding_amount, 0))}</td><td class="text-right">{matrixNpfValid ? `${(matrixQualityRows.filter(row => row.label === item.code).reduce((sum, row) => sum + row.outstanding_amount, 0) * 100 / matrixNpfValid).toFixed(2)}%` : '—'}</td></tr>{/each}
+          {#each headToHeadRows as item}{@const dpdAmt = matrixDpdTotals[item.bucket] ?? 0}{@const qualAmt = matrixQualityTotals[item.code] ?? 0}<tr><th>{item.code}. {item.name}</th><td>{item.twpCriteria}</td><td class="text-right">{money(dpdAmt)}</td><td class="text-right">{matrixOutstanding ? `${(dpdAmt * 100 / matrixOutstanding).toFixed(2)}%` : '—'}</td><td>{item.npfCriteria}</td><td class="text-right">{money(qualAmt)}</td><td class="text-right">{matrixNpfValid ? `${(qualAmt * 100 / matrixNpfValid).toFixed(2)}%` : '—'}</td></tr>{/each}
           <tr class="radar-total"><th>{matrixLabel || 'Pilih platform'}</th><td>Semua Kategori DPD</td><td class="text-right">{money(matrixOutstanding)}</td><td class="text-right">{matrixOutstanding ? '100.00%' : '—'}</td><td>KOL 1 s.d. Kol 5 valid</td><td class="text-right">{money(matrixNpfValid)}</td><td class="text-right">{matrixNpfValid ? '100.00%' : '—'}</td></tr>
         </tbody></table></div>
         <p class="dashboard-note">TWP dihitung dari hari keterlambatan (DPD), sedangkan NPF dihitung dari kode kualitas pendanaan. Data DPD kosong atau tidak valid tidak masuk ke bucket TWP.</p>

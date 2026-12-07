@@ -16,10 +16,11 @@ import sys
 import threading
 import uuid
 import warnings
+import xml.etree.ElementTree as ET
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
-from contextlib import asynccontextmanager, ExitStack
+from contextlib import asynccontextmanager, closing, ExitStack
 from datetime import date
 from pathlib import Path
 from typing import Any, Literal
@@ -70,6 +71,60 @@ HEADERS = {
     "Kode Kualitas Pendanaan": "quality_code", "Kode Sifat Pendanaan": "loan_nature_code",
 }
 REQUIRED_HEADERS = {"lender_name", "borrower_identity_no", "outstanding_amount"}
+HAPUS_BUKU_RE = re.compile(r"hapus[\s_-]*buku|write[\s_-]*off", re.IGNORECASE)
+NIK_RE = re.compile(r"[0-9]{16}")
+ID_NUM_RE = re.compile(r"[+-]?(?:\d+|\d{1,3}(?:\.\d{3})+)(?:,\d+)?")
+EN_NUM_RE = re.compile(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?")
+GROUP_COMMA_RE = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+")
+GROUP_DOT_RE = re.compile(r"[+-]?\d{1,3}(?:\.\d{3})+")
+BORROWER_KEY_RE = re.compile(r"[a-f0-9]{64}")
+NON_WORD_RE = re.compile(r"\W")
+MONTH_DAYS = (0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+
+
+_UNSAFE_PREFIXES = ('=', '+', '-', '@', '\t', '\r', '\n')
+_UNSAFE_FIRST = frozenset(_UNSAFE_PREFIXES)
+
+
+def _safe_cell(value: Any) -> Any:
+    if isinstance(value, str) and value:
+        first = value[0]
+        if first in _UNSAFE_FIRST or (first.isspace() and value.lstrip().startswith(_UNSAFE_PREFIXES)):
+            return "'" + value
+    return value
+
+
+def _row_has_data(values) -> bool:
+    for value in values:
+        if value is None:
+            continue
+        if isinstance(value, (int, float)):
+            return True
+        if str(value).strip():
+            return True
+    return False
+
+
+class _ClosingIter:
+    def __init__(self, gen, cleanup):
+        self._gen = gen
+        self._cleanup = cleanup
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        try:
+            return next(self._gen)
+        except StopIteration:
+            self.close()
+            raise
+
+    def close(self):
+        cleanup, self._cleanup = self._cleanup, None
+        if cleanup is not None:
+            cleanup()
+        self._gen.close()
 
 
 def connect() -> duckdb.DuckDBPyConnection:
@@ -499,19 +554,30 @@ def delete_submission(submission_id: uuid.UUID):
     return {"status": "deleted"}
 
 
+def _xlsx_sheet_names(path: Path) -> list[str]:
+    with zipfile.ZipFile(path) as archive:
+        with archive.open("xl/workbook.xml") as wb_xml:
+            root = ET.parse(wb_xml).getroot()
+    names = []
+    for elem in root.iter():
+        if elem.tag.endswith("}sheet") or elem.tag == "sheet":
+            name = elem.attrib.get("name")
+            if name is not None:
+                names.append(name)
+    if not names:
+        raise ValueError("Workbook tidak memiliki sheet.")
+    return names
+
+
 @app.post("/api/v1/imports/discover")
 def imports_discover(payload: DiscoverRequest):
     items, directories, skipped = discover_paths(payload.paths)
-    from openpyxl import load_workbook
     for item in items:
         if item["status"] != "ready" or Path(item["path"]).suffix.lower() != '.xlsx':
             continue
         try:
-            book = load_workbook(item["path"], read_only=True, data_only=True)
-            try:
-                item['sheets'] = [name for name in book.sheetnames if not re.search(r"hapus[\s_-]*buku|write[\s_-]*off", name, re.IGNORECASE)]
-            finally:
-                book.close()
+            sheet_names = _xlsx_sheet_names(Path(item["path"]))
+            item['sheets'] = [name for name in sheet_names if not HAPUS_BUKU_RE.search(name)]
             if not item['sheets']:
                 item.update(status='error', message='Workbook hanya berisi sheet Hapus Buku.')
         except Exception:
@@ -607,31 +673,45 @@ def imports_review(payload: ReviewRequest):
                 result['unmapped_columns'] = [str(name) if name else f"Kolom {index + 1}" for index, name in enumerate(headers) if index not in mapped]
                 missing = REQUIRED_HEADERS - set(mapping)
                 if missing:
+                    if hasattr(rows, 'close'):
+                        rows.close()
                     result["errors"].append("Kolom wajib tidak ditemukan: " + ", ".join(sorted(missing)))
                 else:
-                    for row_no, values in rows:
-                        if not any(str(value).strip() for value in values if value is not None):
-                            continue
-                        result["source_rows"] += 1
-                        result["accepted_rows"] += 1
-                        for field, parser in (("outstanding_amount", parse_amount), ("days_past_due", parse_dpd), ("quality_code", parse_kol)):
-                            index = mapping.get(field)
-                            value = values[index] if index is not None and index < len(values) else None
-                            if value not in (None, "") and parser(value, options.number_locale) is None:
-                                warn(row_no, field, "Nilai tidak valid dan akan tetap kosong")
-                        identity_index = mapping.get("borrower_identity_no")
-                        identity_value = values[identity_index] if identity_index is not None and identity_index < len(values) else None
-                        if isinstance(identity_value, (int, float)):
-                            result["accepted_rows"] -= 1
-                            result["skipped_rows"] += 1
-                            warn(row_no, "borrower_identity_no", "Baris dilewati: identitas berupa angka; nol awal mungkin sudah hilang di workbook")
-                        elif identity_value not in (None, "") and not borrower_identity_hash(
-                            str(identity_value),
-                            str(values[mapping["borrower_birth_date"]]) if mapping.get("borrower_birth_date") is not None and mapping["borrower_birth_date"] < len(values) and values[mapping["borrower_birth_date"]] not in (None, "") else None,
-                        )[0]:
-                            result["accepted_rows"] -= 1
-                            result["skipped_rows"] += 1
-                            warn(row_no, "borrower_identity_no", "Baris dilewati: identitas tidak valid dan tidak dapat dicocokkan lintas platform")
+                    idx_amount = mapping.get("outstanding_amount")
+                    idx_dpd = mapping.get("days_past_due")
+                    idx_kol = mapping.get("quality_code")
+                    idx_identity = mapping.get("borrower_identity_no")
+                    idx_birth_date = mapping.get("borrower_birth_date")
+                    locale = options.number_locale
+                    with closing(rows):
+                        for row_no, values in rows:
+                            if not _row_has_data(values):
+                                continue
+                            result["source_rows"] += 1
+                            result["accepted_rows"] += 1
+                            n_vals = len(values)
+                            for field, idx, parser in (
+                                ("outstanding_amount", idx_amount, parse_amount),
+                                ("days_past_due", idx_dpd, parse_dpd),
+                                ("quality_code", idx_kol, parse_kol),
+                            ):
+                                value = values[idx] if idx is not None and idx < n_vals else None
+                                if value not in (None, "") and parser(value, locale) is None:
+                                    warn(row_no, field, "Nilai tidak valid dan akan tetap kosong")
+                            identity_value = values[idx_identity] if idx_identity is not None and idx_identity < n_vals else None
+                            if isinstance(identity_value, (int, float)):
+                                result["accepted_rows"] -= 1
+                                result["skipped_rows"] += 1
+                                warn(row_no, "borrower_identity_no", "Baris dilewati: identitas berupa angka; nol awal mungkin sudah hilang di workbook")
+                            elif identity_value not in (None, ""):
+                                birth_raw = values[idx_birth_date] if idx_birth_date is not None and idx_birth_date < n_vals else None
+                                if not borrower_identity_hash(
+                                    str(identity_value),
+                                    str(birth_raw) if birth_raw not in (None, "") else None,
+                                )[0]:
+                                    result["accepted_rows"] -= 1
+                                    result["skipped_rows"] += 1
+                                    warn(row_no, "borrower_identity_no", "Baris dilewati: identitas tidak valid dan tidak dapat dicocokkan lintas platform")
                     if not result["source_rows"]:
                         result["errors"].append("Tidak ada baris data setelah header.")
                 result["valid"] = not result["errors"]
@@ -716,7 +796,9 @@ def inspect_columns(payload: ColumnInspection):
     if item['status'] != 'ready':
         raise HTTPException(400, item['message'] or 'File tidak dapat dibaca.')
     try:
-        headers, _, sheet, _ = iter_source_rows(Path(payload.path), payload.sheet_name, payload.header_row, payload.format)
+        headers, rows, sheet, _ = iter_source_rows(Path(payload.path), payload.sheet_name, payload.header_row, payload.format)
+        if hasattr(rows, 'close'):
+            rows.close()
         if len(headers) > 16384:
             raise ValueError("Jumlah kolom melewati batas 16384.")
         return {"headers": [str(value) if value is not None else '' for value in headers],
@@ -754,8 +836,11 @@ def iter_source_rows(path: Path, sheet_name: str | None = None, selected_header_
         else:
             dialect = csv.excel
         delimiter = dialect.delimiter if options.csv_delimiter == 'auto' else options.csv_delimiter
+        if sheet_name:
+            raise ValueError("Pemilihan sheet hanya berlaku untuk XLSX.")
         header, header_row = [], 0
-        with path.open("r", encoding=encoding, newline="") as text:
+        text = path.open("r", encoding=encoding, newline="")
+        try:
             reader = csv.reader(text, dialect, delimiter=delimiter)
             for number, row in enumerate(reader, start=1):
                 if (selected_header_row is not None and number == selected_header_row) or (selected_header_row is None and header_matches(row)):
@@ -765,21 +850,20 @@ def iter_source_rows(path: Path, sheet_name: str | None = None, selected_header_
                     break
             if not header:
                 raise ValueError("Baris header yang dipilih tidak ditemukan atau kosong." if selected_header_row else "Header nominatif yang diwajibkan tidak ditemukan dalam 20 baris pertama.")
+        except Exception:
+            text.close()
+            raise
 
         def csv_data_rows():
-            with path.open("r", encoding=encoding, newline="") as text:
-                for number, row in enumerate(csv.reader(text, dialect, delimiter=delimiter), start=1):
-                    if number > header_row:
-                        yield number, row
+            for number, row in enumerate(reader, start=header_row + 1):
+                yield number, row
 
-        if sheet_name:
-            raise ValueError("Pemilihan sheet hanya berlaku untuk XLSX.")
-        return header, csv_data_rows(), None, header_row
+        return header, _ClosingIter(csv_data_rows(), text.close), None, header_row
     elif path.suffix.lower() == ".xlsx":
         from openpyxl import load_workbook
 
         def outstanding_sheet(book):
-            available = [name for name in book.sheetnames if not re.search(r"hapus[\s_-]*buku|write[\s_-]*off", name, re.IGNORECASE)]
+            available = [name for name in book.sheetnames if not HAPUS_BUKU_RE.search(name)]
             if not available:
                 raise ValueError("Workbook hanya berisi sheet Hapus Buku; pilih file outstanding.")
             if sheet_name:
@@ -792,63 +876,67 @@ def iter_source_rows(path: Path, sheet_name: str | None = None, selected_header_
         workbook = load_workbook(path, read_only=True, data_only=True)
         try:
             sheet = outstanding_sheet(workbook)
+            sheet_title = sheet.title
+            row_iter = enumerate(sheet.iter_rows(values_only=True), start=1)
+            header, header_row = [], 0
+            limit_row = selected_header_row or 20
+            for number, row in row_iter:
+                values = [str(value) if value is not None else "" for value in row]
+                if (selected_header_row is not None and number == selected_header_row) or (selected_header_row is None and header_matches(values)):
+                    header, header_row = values, number
+                    break
+                if number >= limit_row:
+                    break
+            if not header:
+                raise ValueError("Baris header yang dipilih tidak ditemukan atau kosong." if selected_header_row else "Header nominatif yang diwajibkan tidak ditemukan dalam 20 baris pertama.")
         except Exception:
             workbook.close()
             raise
-        header, header_row = [], 0
-        for number, row in enumerate(sheet.iter_rows(values_only=True), start=1):
-            values = [str(value or "") for value in row]
-            if (selected_header_row is not None and number == selected_header_row) or (selected_header_row is None and header_matches(values)):
-                header, header_row = values, number
-                break
-            if number >= (selected_header_row or 20):
-                break
-        if not header:
-            workbook.close()
-            raise ValueError("Baris header yang dipilih tidak ditemukan atau kosong." if selected_header_row else "Header nominatif yang diwajibkan tidak ditemukan dalam 20 baris pertama.")
-        workbook.close()
 
         def xlsx_data_rows():
-            book = load_workbook(path, read_only=True, data_only=True)
-            try:
-                selected = outstanding_sheet(book)
-                for number, row in enumerate(selected.iter_rows(values_only=True), start=1):
-                    if number > header_row:
-                        yield number, [value if value is not None else "" for value in row]
-            finally:
-                book.close()
+            for number, row in row_iter:
+                yield number, [value if value is not None else "" for value in row]
 
-        return header, xlsx_data_rows(), sheet.title, header_row
+        return header, _ClosingIter(xlsx_data_rows(), workbook.close), sheet_title, header_row
     else:
         raise ValueError("Format tidak didukung")
 
 
 def parse_number(value: Any, locale: str = 'auto') -> Decimal | None:
-    if not value or not str(value).strip():
-        return Decimal(0) if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool) else None
-    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    if isinstance(value, float):
         try:
             parsed = Decimal(str(value))
             return parsed if parsed.is_finite() else None
         except InvalidOperation:
             return None
-    value = str(value).strip().replace(" ", "")
+    text = value.strip() if isinstance(value, str) else str(value).strip()
+    if not text:
+        return None
+    text = text.replace(" ", "")
     if locale == 'id':
-        if not re.fullmatch(r'[+-]?(?:\d+|\d{1,3}(?:\.\d{3})+)(?:,\d+)?', value):
+        if not ID_NUM_RE.fullmatch(text):
             return None
-        value = value.replace('.', '').replace(',', '.')
+        text = text.replace('.', '').replace(',', '.')
     elif locale == 'en':
-        if not re.fullmatch(r'[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?', value):
+        if not EN_NUM_RE.fullmatch(text):
             return None
-        value = value.replace(',', '')
-    elif "," in value and "." in value:
-        value = value.replace(".", "").replace(",", ".") if value.rfind(",") > value.rfind(".") else value.replace(",", "")
-    elif "," in value:
-        value = value.replace(",", "") if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+", value) else value.replace(",", ".")
-    elif "." in value and re.fullmatch(r"[+-]?\d{1,3}(?:\.\d{3})+", value):
-        value = value.replace(".", "")
+        text = text.replace(',', '')
+    elif "," in text and "." in text:
+        text = text.replace(".", "").replace(",", ".") if text.rfind(",") > text.rfind(".") else text.replace(",", "")
+    elif "," in text:
+        text = text.replace(",", "") if GROUP_COMMA_RE.fullmatch(text) else text.replace(",", ".")
+    elif "." in text and GROUP_DOT_RE.fullmatch(text):
+        text = text.replace(".", "")
     try:
-        parsed = Decimal(value)
+        parsed = Decimal(text)
         return parsed if parsed.is_finite() else None
     except InvalidOperation:
         return None
@@ -877,12 +965,15 @@ def parse_kol(value: Any, locale: str = 'auto') -> int | None:
 
 
 def borrower_identity_hash(identity: str | None, birth_date: str | None) -> tuple[str | None, str | None]:
-    value = str(identity or "").strip()
-    if not re.fullmatch(r"[0-9]{16}", value) or value[:6] == "000000":
+    value = (identity if isinstance(identity, str) else str(identity or "")).strip()
+    if not NIK_RE.fullmatch(value) or value[:6] == "000000":
         return None, None
     raw_day, month, year = int(value[6:8]), int(value[8:10]), int(value[10:12])
     day = raw_day - 40 if 41 <= raw_day <= 71 else raw_day if 1 <= raw_day <= 31 else 0
-    if not day or not 1 <= month <= 12 or day > calendar.monthrange(2000 + year, month)[1]:
+    if not day or not 1 <= month <= 12:
+        return None, None
+    max_day = 29 if month == 2 and year % 4 == 0 else MONTH_DAYS[month]
+    if day > max_day:
         return None, None
     if birth_date:
         try:
@@ -948,29 +1039,59 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                             csv_writer = csv.writer(staged, lineterminator="\n")
                             def write_row(row):
                                 csv_writer.writerow([null_marker if value is None else value for value in row])
-                            for row_no, values in rows:
-                                if cancel and row_no % 1000 == 0 and cancel.is_set():
-                                    raise ImportCancelled()
-                                if not any(str(value).strip() for value in values if value is not None):
-                                    continue
-                                source_rows += 1
-                                def val(key: str):
-                                    index = mapping.get(key)
-                                    return str(values[index]).strip() if index is not None and index < len(values) and values[index] not in (None, "") else None
-                                def raw(key: str):
-                                    index = mapping.get(key)
-                                    return values[index] if index is not None and index < len(values) else None
-                                identity_value = val("borrower_identity_no")
-                                if identity_value and not borrower_identity_hash(identity_value, val("borrower_birth_date"))[0]:
-                                    continue
-                                amount = parse_amount(raw("outstanding_amount"), meta.format.number_locale)
-                                dpd = parse_dpd(raw("days_past_due"), meta.format.number_locale)
-                                kol = parse_kol(raw("quality_code"), meta.format.number_locale)
-                                match_key, borrower_ref = borrower_identity_hash(val("borrower_identity_no"), val("borrower_birth_date"))
-                                write_row((submission_id, row_no, meta.platform_name.strip(), val("lender_id"), val("lender_identity_no"), val("lender_name"),
-                                    match_key, borrower_ref, identity_value, val("borrower_name"), val("loan_id"), val("contract_no"),
-                                    val("credit_grade"), dpd, amount, kol, source.name, meta.reporting_period))
-                                count += 1
+                            platform_clean = meta.platform_name.strip()
+                            source_name = source.name
+                            period_val = meta.reporting_period
+                            locale = meta.format.number_locale
+                            idx_lender_id = mapping.get("lender_id")
+                            idx_lender_ident = mapping.get("lender_identity_no")
+                            idx_lender_name = mapping.get("lender_name")
+                            idx_ident = mapping.get("borrower_identity_no")
+                            idx_birth = mapping.get("borrower_birth_date")
+                            idx_bname = mapping.get("borrower_name")
+                            idx_loan_id = mapping.get("loan_id")
+                            idx_contract = mapping.get("contract_no")
+                            idx_grade = mapping.get("credit_grade")
+                            idx_dpd = mapping.get("days_past_due")
+                            idx_amt = mapping.get("outstanding_amount")
+                            idx_kol = mapping.get("quality_code")
+
+                            def _str_val(values, n_vals, idx):
+                                if idx is not None and idx < n_vals:
+                                    v = values[idx]
+                                    if v not in (None, ""):
+                                        return v.strip() if isinstance(v, str) else str(v).strip()
+                                return None
+
+                            with closing(rows):
+                                for row_no, values in rows:
+                                    if cancel and row_no % 1000 == 0 and cancel.is_set():
+                                        raise ImportCancelled()
+                                    if not _row_has_data(values):
+                                        continue
+                                    source_rows += 1
+                                    n_vals = len(values)
+                                    identity_value = _str_val(values, n_vals, idx_ident)
+                                    birth_value = _str_val(values, n_vals, idx_birth)
+                                    match_key, borrower_ref = borrower_identity_hash(identity_value, birth_value)
+                                    if identity_value and not match_key:
+                                        continue
+                                    amount = parse_amount(values[idx_amt] if idx_amt is not None and idx_amt < n_vals else None, locale)
+                                    dpd = parse_dpd(values[idx_dpd] if idx_dpd is not None and idx_dpd < n_vals else None, locale)
+                                    kol = parse_kol(values[idx_kol] if idx_kol is not None and idx_kol < n_vals else None, locale)
+                                    write_row((
+                                        submission_id, row_no, platform_clean,
+                                        _str_val(values, n_vals, idx_lender_id),
+                                        _str_val(values, n_vals, idx_lender_ident),
+                                        _str_val(values, n_vals, idx_lender_name),
+                                        match_key, borrower_ref, identity_value,
+                                        _str_val(values, n_vals, idx_bname),
+                                        _str_val(values, n_vals, idx_loan_id),
+                                        _str_val(values, n_vals, idx_contract),
+                                        _str_val(values, n_vals, idx_grade),
+                                        dpd, amount, kol, source_name, period_val,
+                                    ))
+                                    count += 1
                         if count:
                             db.execute(f"COPY loans FROM ? (FORMAT CSV, AUTO_DETECT false, HEADER false, ESCAPE '\"', NULL '{null_marker}')", [str(staged_path)])
                     finally:
@@ -1148,51 +1269,51 @@ def selected_platforms(value: str) -> list[str]:
     return names
 
 
-@app.get("/api/v1/dashboard/summary")
-def dashboard_summary(reporting_period: date, platforms_json: str = ""):
-    names = selected_platforms(platforms_json)
-    with DB_LOCK, database_connection() as db:
-        rows = db.execute("""SELECT platform_name, count(*) AS loan_rows,
-            sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0) AS outstanding,
-            sum(CASE WHEN days_past_due > 90 THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0) AS twp90,
-            sum(CASE WHEN quality_code IN (3,4,5) THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0) AS npf,
-            sum(CASE WHEN quality_code IN (1,2,3,4,5) THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0) AS valid_kol,
-            count(*) FILTER (WHERE days_past_due IS NULL) AS missing_dpd,
-            count(*) FILTER (WHERE quality_code IS NULL) AS missing_kol,
-            count(*) FILTER (WHERE outstanding_amount IS NULL) AS missing_amount,
-            count(*) FILTER (WHERE outstanding_amount < 0) AS negative_amount
-            FROM current_loans WHERE reporting_period = ? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
-            GROUP BY platform_name ORDER BY platform_name""", [reporting_period, bool(names), names]).fetchall()
-        quality_rows = db.execute("""SELECT platform_name, quality_code, sum(outstanding_amount)
-            FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
-              AND outstanding_amount>=0 AND quality_code IN (1,2,3,4,5)
-            GROUP BY platform_name, quality_code""", [reporting_period, bool(names), names]).fetchall()
-        dpd_rows = db.execute("""SELECT platform_name,
-                CASE WHEN days_past_due=0 THEN '0' WHEN days_past_due BETWEEN 1 AND 30 THEN '1–30'
-                     WHEN days_past_due BETWEEN 31 AND 60 THEN '31–60' WHEN days_past_due BETWEEN 61 AND 90 THEN '61–90'
-                     WHEN days_past_due>90 THEN '>90' END AS bucket, sum(outstanding_amount)
-            FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
-              AND outstanding_amount>=0 AND days_past_due>=0
-            GROUP BY platform_name, bucket""", [reporting_period, bool(names), names]).fetchall()
-    quality_by_platform: dict[str, list[dict[str, Any]]] = {}
-    for platform_name, code, amount in quality_rows:
-        quality_by_platform.setdefault(platform_name, []).append({"label": str(code), "outstanding_amount": float(amount or 0)})
-    dpd_by_platform: dict[str, list[dict[str, Any]]] = {}
-    for platform_name, bucket, amount in dpd_rows:
-        if bucket:
-            dpd_by_platform.setdefault(platform_name, []).append({"bucket": bucket, "outstanding_amount": float(amount or 0)})
-    dpd_order = {"0": 0, "1–30": 1, "31–60": 2, "61–90": 3, ">90": 4}
+def _dashboard_summary_db(db, reporting_period: date, names: list[str]):
+    rows = db.execute("""SELECT platform_name, count(*) AS loan_rows,
+        sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0) AS outstanding,
+        sum(CASE WHEN days_past_due > 90 THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0) AS twp90,
+        sum(CASE WHEN quality_code IN (3,4,5) THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0) AS npf,
+        sum(CASE WHEN quality_code IN (1,2,3,4,5) THEN outstanding_amount ELSE 0 END) FILTER (WHERE outstanding_amount >= 0) AS valid_kol,
+        count(*) FILTER (WHERE days_past_due IS NULL) AS missing_dpd,
+        count(*) FILTER (WHERE quality_code IS NULL) AS missing_kol,
+        count(*) FILTER (WHERE outstanding_amount IS NULL) AS missing_amount,
+        count(*) FILTER (WHERE outstanding_amount < 0) AS negative_amount,
+        sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0 AND quality_code = 1) AS q1,
+        sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0 AND quality_code = 2) AS q2,
+        sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0 AND quality_code = 3) AS q3,
+        sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0 AND quality_code = 4) AS q4,
+        sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0 AND quality_code = 5) AS q5,
+        sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0 AND days_past_due = 0) AS d0,
+        sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0 AND days_past_due BETWEEN 1 AND 30) AS d1,
+        sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0 AND days_past_due BETWEEN 31 AND 60) AS d2,
+        sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0 AND days_past_due BETWEEN 61 AND 90) AS d3,
+        sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0 AND days_past_due > 90) AS d4
+        FROM current_loans WHERE reporting_period = ? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
+        GROUP BY platform_name ORDER BY platform_name""", [reporting_period, bool(names), names]).fetchall()
     platforms = []
-    for name, count, outstanding, twp90, npf, valid_kol, missing_dpd, missing_kol, missing_amount, negative_amount in rows:
+    for (name, count, outstanding, twp90, npf, valid_kol, missing_dpd, missing_kol, missing_amount, negative_amount,
+         q1, q2, q3, q4, q5, d0, d1, d2, d3, d4) in rows:
+        quality_codes = [{"label": str(code), "outstanding_amount": float(amount or 0)}
+                         for code, amount in ((1, q1), (2, q2), (3, q3), (4, q4), (5, q5)) if amount is not None]
+        dpd_buckets = [{"bucket": bucket, "outstanding_amount": float(amount or 0)}
+                       for bucket, amount in (("0", d0), ("1–30", d1), ("31–60", d2), ("61–90", d3), (">90", d4)) if amount is not None]
         platforms.append({"platform_name": name, "loan_rows": count, "outstanding_amount": float(outstanding) if outstanding is not None else None,
             "twp90_amount": float(twp90) if twp90 is not None else None, "twp90_percent": float(twp90 / outstanding * 100) if outstanding and twp90 is not None else None,
             "npf_gross_amount": float(npf) if npf is not None else None, "npf_valid_outstanding": float(valid_kol) if valid_kol is not None else None,
             "npf_gross_percent": float(npf / valid_kol * 100) if valid_kol else None,
-            "quality_codes": quality_by_platform.get(name, []),
-            "dpd_buckets": sorted(dpd_by_platform.get(name, []), key=lambda item: dpd_order[item["bucket"]]),
+            "quality_codes": quality_codes,
+            "dpd_buckets": dpd_buckets,
             "missing_dpd_rows": missing_dpd, "missing_kol_rows": missing_kol,
             "missing_amount_rows": missing_amount, "negative_amount_rows": negative_amount})
     return {"reporting_period": reporting_period.isoformat(), "platforms": platforms}
+
+
+@app.get("/api/v1/dashboard/summary")
+def dashboard_summary(reporting_period: date, platforms_json: str = ""):
+    names = selected_platforms(platforms_json)
+    with DB_LOCK, database_connection() as db:
+        return _dashboard_summary_db(db, reporting_period, names)
 
 
 @app.get("/api/v1/dashboard/borrower-exposures")
@@ -1203,13 +1324,13 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
         "platforms_gt3": "b.positive_platforms>3",
         "outstanding_gt_100m": "b.total_amount>100000000",
         "kol_3_5": "b.has_bad_kol",
-        "quality_different": "(b.within_difference OR (b.quality_platforms>1 AND k.code_count>1))",
+        "quality_different": "(b.within_difference OR (b.quality_platforms>1 AND b.code_count>1))",
         "within_platform_difference": "b.within_difference",
-        "across_platform_difference": "b.quality_platforms>1 AND k.code_count>1",
+        "across_platform_difference": "b.quality_platforms>1 AND b.code_count>1",
     }
     predicates = []
-    base_params: list[Any] = [reporting_period, bool(names), names, reporting_period, bool(names), names]
-    params = list(base_params)
+    base_params: list[Any] = [reporting_period, bool(names), names]
+    params: list[Any] = []
     try:
         selected_criteria = json.loads(criteria_json) if criteria_json else ([] if criterion == "all" else [criterion])
     except (TypeError, ValueError):
@@ -1222,37 +1343,39 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
     if query:
         predicates.append("(lower(coalesce(b.borrower_name,'')) LIKE ? OR lower(coalesce(b.borrower_ref,'')) LIKE ? OR EXISTS (SELECT 1 FROM current_loans x WHERE x.borrower_match_key=b.match_key AND x.reporting_period=? AND (NOT ? OR x.platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND (lower(x.platform_name) LIKE ? OR lower(coalesce(x.borrower_identity_no,'')) LIKE ?)))")
         params.extend([f"%{query}%", f"%{query}%", reporting_period, bool(names), names, f"%{query}%", f"%{query}%"])
-    filter_sql = " AND " + " AND ".join(predicates) if predicates else ""
+    filter_sql = " WHERE " + " AND ".join(predicates) if predicates else ""
     with DB_LOCK, database_connection() as db:
-        base_query = """WITH borrower_platform AS (
-            SELECT borrower_match_key AS match_key, platform_name, min(borrower_ref) AS borrower_ref, min(borrower_identity_no) AS borrower_identity_no, min(borrower_name) AS borrower_name,
-                sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0) AS amount,
-                count(*) AS loan_count, bool_or(quality_code IN (3,4,5)) AS has_bad_kol,
-                count(DISTINCT quality_code) AS kol_count,
-                list_sort(list_distinct(list(quality_code) FILTER (WHERE quality_code IS NOT NULL))) AS quality_codes
-            FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND borrower_match_key IS NOT NULL
-            GROUP BY borrower_match_key, platform_name
-        ), borrower_summary AS (
-            SELECT match_key, min(borrower_ref) AS borrower_ref, min(borrower_identity_no) AS borrower_identity_no, min(borrower_name) AS borrower_name, sum(amount) AS total_amount,
-                count(*) FILTER (WHERE coalesce(amount,0)>0) AS positive_platforms,
-                bool_or(has_bad_kol) AS has_bad_kol, sum(kol_count) AS per_platform_kol_count,
-                bool_or(kol_count>1) AS within_difference,
-                count(*) FILTER (WHERE quality_codes IS NOT NULL AND len(quality_codes)>0) AS quality_platforms,
-                list(struct_pack(platform_name := platform_name, amount := amount, loan_count := loan_count, quality_codes := quality_codes)) AS platforms
-            FROM borrower_platform GROUP BY match_key
-        ), distinct_kols AS (
-            SELECT borrower_match_key AS match_key, count(DISTINCT quality_code) AS code_count
-            FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND borrower_match_key IS NOT NULL
-            GROUP BY borrower_match_key
-        ) SELECT b.match_key, b.borrower_name, b.total_amount, b.positive_platforms, b.has_bad_kol,
-            k.code_count, b.platforms, b.borrower_ref, b.borrower_identity_no, b.within_difference, b.quality_platforms FROM borrower_summary b JOIN distinct_kols k USING(match_key)
-        WHERE (b.positive_platforms>3 OR b.total_amount>100000000 OR b.has_bad_kol OR (b.per_platform_kol_count>0 AND k.code_count>1))"""
-        filtered_query = base_query + filter_sql
-        matched_total = db.execute(f"SELECT count(*) FROM ({base_query}) q", base_params).fetchone()[0]
-        total = db.execute(f"SELECT count(*) FROM ({filtered_query}) q", params).fetchone()[0]
-        rows = db.execute(filtered_query + " ORDER BY b.total_amount DESC, b.match_key LIMIT ? OFFSET ?",
-                          [*params, limit, offset]).fetchall()
-        missing_identity_rows = db.execute("SELECT count(*) FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND borrower_match_key IS NULL", [reporting_period, bool(names), names]).fetchone()[0]
+        db.execute("""CREATE OR REPLACE TEMP TABLE _borrower_base AS
+            WITH borrower_platform AS (
+                SELECT borrower_match_key AS match_key, platform_name, min(borrower_ref) AS borrower_ref, min(borrower_identity_no) AS borrower_identity_no, min(borrower_name) AS borrower_name,
+                    sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0) AS amount,
+                    count(*) AS loan_count, bool_or(quality_code IN (3,4,5)) AS has_bad_kol,
+                    count(DISTINCT quality_code) AS kol_count,
+                    list_sort(list_distinct(list(quality_code) FILTER (WHERE quality_code IS NOT NULL))) AS quality_codes
+                FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND borrower_match_key IS NOT NULL
+                GROUP BY borrower_match_key, platform_name
+            ), borrower_summary AS (
+                SELECT match_key, min(borrower_ref) AS borrower_ref, min(borrower_identity_no) AS borrower_identity_no, min(borrower_name) AS borrower_name, sum(amount) AS total_amount,
+                    count(*) FILTER (WHERE coalesce(amount,0)>0) AS positive_platforms,
+                    bool_or(has_bad_kol) AS has_bad_kol, sum(kol_count) AS per_platform_kol_count,
+                    bool_or(kol_count>1) AS within_difference,
+                    count(*) FILTER (WHERE quality_codes IS NOT NULL AND len(quality_codes)>0) AS quality_platforms,
+                    len(list_distinct(flatten(list(quality_codes)))) AS code_count,
+                    list(struct_pack(platform_name := platform_name, amount := amount, loan_count := loan_count, quality_codes := quality_codes)) AS platforms
+                FROM borrower_platform GROUP BY match_key
+            )
+            SELECT b.match_key, b.borrower_name, b.total_amount, b.positive_platforms, b.has_bad_kol,
+                b.code_count, b.platforms, b.borrower_ref, b.borrower_identity_no, b.within_difference, b.quality_platforms
+            FROM borrower_summary b
+            WHERE (b.positive_platforms>3 OR b.total_amount>100000000 OR b.has_bad_kol OR (b.per_platform_kol_count>0 AND b.code_count>1))""", base_params)
+        try:
+            matched_total = db.execute("SELECT count(*) FROM _borrower_base").fetchone()[0]
+            total = db.execute(f"SELECT count(*) FROM _borrower_base b{filter_sql}", params).fetchone()[0] if filter_sql else matched_total
+            rows = db.execute(f"SELECT match_key, borrower_name, total_amount, positive_platforms, has_bad_kol, code_count, platforms, borrower_ref, borrower_identity_no, within_difference, quality_platforms FROM _borrower_base b{filter_sql} ORDER BY b.total_amount DESC, b.match_key LIMIT ? OFFSET ?",
+                              [*params, limit, offset]).fetchall()
+            missing_identity_rows = db.execute("SELECT count(*) FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND borrower_match_key IS NULL", base_params).fetchone()[0]
+        finally:
+            db.execute("DROP TABLE IF EXISTS _borrower_base")
     items = []
     for match_key, borrower_name, amount, platforms_count, has_bad, code_count, platform_rows, borrower_ref, borrower_identity_no, within_sql, quality_platforms in rows:
         sets = [set(str(code) for code in (item["quality_codes"] or [])) for item in platform_rows]
@@ -1262,7 +1385,7 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
         platform_items = [{"platform_name": row["platform_name"], "outstanding_amount": float(row["amount"]) if row["amount"] is not None else None,
                            "loan_count": row["loan_count"], "quality_codes": row["quality_codes"] or []} for row in platform_rows]
         items.append({"borrower_key": match_key, "borrower_ref": borrower_ref or "Tidak dapat dicocokkan",
-            "borrower_identity_no": borrower_identity_no if borrower_identity_no and re.fullmatch(r"[0-9]{16}", str(borrower_identity_no)) else None,
+            "borrower_identity_no": borrower_identity_no if borrower_identity_no and NIK_RE.fullmatch(str(borrower_identity_no)) else None,
             "borrower_name": borrower_name,
             "total_outstanding": float(amount) if amount is not None else None, "platform_count": platforms_count, "has_kol_3_5": bool(has_bad),
             "has_quality_variation": quality_difference, "within_platform_difference": within_difference,
@@ -1278,131 +1401,130 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
 
 @app.get("/api/v1/dashboard/lender-kol-distribution")
 def lender_kol_distribution(reporting_period: date, platforms_json: str = ""):
-    with DB_LOCK:
-        return _lender_kol_distribution(reporting_period, platforms_json)
+    names = selected_platforms(platforms_json)
+    with DB_LOCK, database_connection() as db:
+        return _lender_kol_distribution_db(db, reporting_period, names)
 
 
 def _lender_kol_distribution(reporting_period: date, platforms_json: str):
     names = selected_platforms(platforms_json)
-    scope_params = [reporting_period, bool(names), names]
     with DB_LOCK, database_connection() as db:
-        platform_totals = {row[0]: row[1] for row in db.execute("""SELECT platform_name, sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0)
-            FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[]))) GROUP BY platform_name""", scope_params).fetchall()}
-        lender_borrower_counts = {(row[0], row[1]): row[2] for row in db.execute("""WITH keyed AS (
-            SELECT platform_name, borrower_match_key, CASE WHEN nullif(trim(lender_id),'') IS NOT NULL THEN 'id:' || trim(lender_id)
-                WHEN nullif(trim(lender_identity_no),'') IS NOT NULL THEN 'identity:' || trim(lender_identity_no)
-                WHEN nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NOT NULL
-                    THEN 'name:' || regexp_replace(lower(trim(lender_name)),'[^[:alnum:]]','','g')
-                ELSE 'unassigned' END AS lender_key
+        return _lender_kol_distribution_db(db, reporting_period, names)
+
+
+def _lender_kol_distribution_db(db, reporting_period: date, names: list[str]):
+    scope_params = [reporting_period, bool(names), names]
+    db.execute("""CREATE OR REPLACE TEMP TABLE _lender_scoped AS
+        WITH base AS (
+            SELECT platform_name, borrower_match_key, lender_id, lender_name, quality_code, outstanding_amount,
+                nullif(trim(lender_id),'') AS tid,
+                nullif(trim(lender_identity_no),'') AS tident,
+                nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') AS tname
             FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
-        ) SELECT platform_name, lender_key, count(DISTINCT borrower_match_key) FROM keyed GROUP BY platform_name, lender_key""",
-            scope_params).fetchall()}
-        rows = db.execute("""WITH keyed AS (
-            SELECT l.*, CASE WHEN nullif(trim(l.lender_id),'') IS NOT NULL THEN 'id:' || trim(l.lender_id)
-                WHEN nullif(trim(l.lender_identity_no),'') IS NOT NULL THEN 'identity:' || trim(l.lender_identity_no)
-                WHEN nullif(regexp_replace(lower(trim(coalesce(l.lender_name,''))),'[^[:alnum:]]','','g'),'') IS NOT NULL
-                    THEN 'name:' || regexp_replace(lower(trim(l.lender_name)),'[^[:alnum:]]','','g')
-                ELSE 'unassigned' END AS lender_key,
-                CASE WHEN nullif(trim(l.lender_id),'') IS NOT NULL THEN 'id'
-                    WHEN nullif(trim(l.lender_identity_no),'') IS NOT NULL THEN 'identity'
-                    WHEN nullif(regexp_replace(lower(trim(coalesce(l.lender_name,''))),'[^[:alnum:]]','','g'),'') IS NOT NULL THEN 'name'
-                    ELSE 'unassigned' END AS key_type
-            FROM current_loans l WHERE l.reporting_period=? AND (NOT ? OR l.platform_name IN (SELECT UNNEST(?::VARCHAR[])))
-        ) SELECT platform_name, lender_key, lender_id, lender_name, key_type, quality_code,
+        )
+        SELECT platform_name, borrower_match_key, lender_id, lender_name, quality_code, outstanding_amount,
+            CASE WHEN tid IS NOT NULL THEN 'id:' || tid
+                 WHEN tident IS NOT NULL THEN 'identity:' || tident
+                 WHEN tname IS NOT NULL THEN 'name:' || tname
+                 ELSE 'unassigned' END AS lender_key,
+            CASE WHEN tid IS NOT NULL THEN 'id'
+                 WHEN tident IS NOT NULL THEN 'identity'
+                 WHEN tname IS NOT NULL THEN 'name'
+                 ELSE 'unassigned' END AS key_type
+        FROM base""", scope_params)
+    try:
+        platform_totals = {row[0]: row[1] for row in db.execute("""SELECT platform_name, sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0)
+            FROM _lender_scoped GROUP BY platform_name""").fetchall()}
+        lender_borrower_counts = {(row[0], row[1]): row[2] for row in db.execute("""SELECT platform_name, lender_key, count(DISTINCT borrower_match_key)
+            FROM _lender_scoped GROUP BY platform_name, lender_key""").fetchall()}
+        rows = db.execute("""SELECT platform_name, lender_key, lender_id, lender_name, key_type, quality_code,
             sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0), count(*), count(DISTINCT borrower_match_key)
-            FROM keyed GROUP BY platform_name, lender_key, lender_id, lender_name, key_type, quality_code
-            ORDER BY platform_name, lender_name, lender_key, quality_code""", scope_params).fetchall()
-        coverage = db.execute("""SELECT count(*) FILTER (WHERE nullif(trim(lender_id),'') IS NULL
-                AND nullif(trim(lender_identity_no),'') IS NULL
-                AND nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NULL) AS missing_lender_rows,
-            coalesce(sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0 AND nullif(trim(lender_id),'') IS NULL
-                AND nullif(trim(lender_identity_no),'') IS NULL
-                AND nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NULL),0) AS unassigned_outstanding,
+            FROM _lender_scoped GROUP BY platform_name, lender_key, lender_id, lender_name, key_type, quality_code
+            ORDER BY platform_name, lender_name, lender_key, quality_code""").fetchall()
+        coverage = db.execute("""SELECT count(*) FILTER (WHERE key_type = 'unassigned') AS missing_lender_rows,
+            coalesce(sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0 AND key_type = 'unassigned'), 0) AS unassigned_outstanding,
             count(*) FILTER (WHERE outstanding_amount IS NULL) AS missing_outstanding_rows
-            FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))""", scope_params).fetchone()
-    result: dict[tuple[str, str], dict[str, Any]] = {}
-    for platform, key, lender_id, lender_name, key_type, kol, amount, loans_count, borrowers in rows:
-        platform_total = platform_totals.get(platform) or 0
-        label = lender_name or lender_id or "Pemberi dana tidak tercantum"
-        group_key = (platform, key)
-        opaque_ref = hmac.new(MATCH_KEY, f"{platform}\0{key}".encode("utf-8"), hashlib.sha256).hexdigest()[:16]
-        entry = result.setdefault(group_key, {"platform_name": platform, "lender_ref": opaque_ref, "_lender_key": key, "lender_name": label,
-            "lender_key_type": key_type, "outstanding_amount": 0.0, "platform_outstanding": float(platform_total),
-            "loan_count": 0, "borrower_count": 0, "_quality": {}})
-        value = float(amount or 0)
-        entry["outstanding_amount"] += value
-        entry["loan_count"] += loans_count
-        code = str(kol) if kol is not None else None
-        quality = entry["_quality"].setdefault(code, {"code": code, "outstanding_amount": 0.0, "loan_count": 0, "borrower_count": 0})
-        quality["outstanding_amount"] += value
-        quality["loan_count"] += loans_count
-        quality["borrower_count"] += borrowers
-    items = list(result.values())
-    lender_counts: dict[str, int] = {}
-    for item in items:
-        lender_counts[item["platform_name"]] = lender_counts.get(item["platform_name"], 0) + 1
-    for item in items:
-        item["lender_count"] = lender_counts[item["platform_name"]]
-        item["lender_share_percent"] = item["outstanding_amount"] / item["platform_outstanding"] * 100 if item["platform_outstanding"] else None
-        item["quality_codes"] = [{**quality, "outstanding_share_percent": quality["outstanding_amount"] / item["outstanding_amount"] * 100 if item["outstanding_amount"] else None}
-                                 for quality in item.pop("_quality").values()]
-        item["borrower_count"] = lender_borrower_counts.get((item["platform_name"], item["_lender_key"]), 0)
-    display_items = []
-    platform_groups: dict[str, list[dict[str, Any]]] = {}
-    for item in items:
-        platform_groups.setdefault(item["platform_name"], []).append(item)
-    for platform, group in platform_groups.items():
-        if len(group) <= 50:
-            display_items.extend(group)
-            continue
-        visible = [item for item in group if (item["lender_share_percent"] or 0) > 1]
-        others = [item for item in group if (item["lender_share_percent"] or 0) <= 1]
-        display_items.extend(visible)
-        if not others:
-            continue
-        keys = [item["_lender_key"] for item in others]
-        with DB_LOCK, database_connection() as db:
-            borrower_count = db.execute("""WITH keyed AS (
-                SELECT borrower_match_key, CASE WHEN nullif(trim(lender_id),'') IS NOT NULL THEN 'id:' || trim(lender_id)
-                    WHEN nullif(trim(lender_identity_no),'') IS NOT NULL THEN 'identity:' || trim(lender_identity_no)
-                    WHEN nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NOT NULL
-                        THEN 'name:' || regexp_replace(lower(trim(lender_name)),'[^[:alnum:]]','','g')
-                    ELSE 'unassigned' END AS lender_key
-                FROM current_loans WHERE reporting_period=? AND platform_name=?
-                ) SELECT count(DISTINCT borrower_match_key) FROM keyed WHERE lender_key IN (SELECT UNNEST(?::VARCHAR[]))""",
-                [reporting_period, platform, keys]).fetchone()[0]
-        amount = sum(item["outstanding_amount"] for item in others)
-        total = others[0]["platform_outstanding"]
-        qualities: dict[str | None, dict[str, Any]] = {}
-        for item in others:
-            for quality in item["quality_codes"]:
-                entry = qualities.setdefault(quality["code"], {"code": quality["code"], "outstanding_amount": 0.0, "loan_count": 0})
-                entry["outstanding_amount"] += quality["outstanding_amount"]
-                entry["loan_count"] += quality["loan_count"]
-        for quality in qualities.values():
-            quality["outstanding_share_percent"] = quality["outstanding_amount"] / amount * 100 if amount else None
-        display_items.append({"platform_name": platform, "lender_ref": "other", "lender_name": "Lender lainnya",
-            "lender_key_type": "grouped", "grouped_count": len(others), "lender_count": len(group),
-            "outstanding_amount": amount, "platform_outstanding": total,
-            "lender_share_percent": amount / total * 100 if total else None,
-            "loan_count": sum(item["loan_count"] for item in others), "borrower_count": borrower_count,
-            "quality_codes": list(qualities.values())})
-    for item in items:
-        item.pop("_lender_key")
-    return {"status": "complete", "reporting_period": reporting_period.isoformat(), "items": items, "display_items": display_items,
-            "coverage": {"missing_lender_rows": coverage[0], "unassigned_outstanding": float(coverage[1]),
-                         "missing_outstanding_rows": coverage[2]}}
+            FROM _lender_scoped""").fetchone()
+        result: dict[tuple[str, str], dict[str, Any]] = {}
+        for platform, key, lender_id, lender_name, key_type, kol, amount, loans_count, borrowers in rows:
+            platform_total = platform_totals.get(platform) or 0
+            label = lender_name or lender_id or "Pemberi dana tidak tercantum"
+            group_key = (platform, key)
+            entry = result.get(group_key)
+            if entry is None:
+                opaque_ref = hmac.new(MATCH_KEY, f"{platform}\0{key}".encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+                entry = {"platform_name": platform, "lender_ref": opaque_ref, "_lender_key": key, "lender_name": label,
+                    "lender_key_type": key_type, "outstanding_amount": 0.0, "platform_outstanding": float(platform_total),
+                    "loan_count": 0, "borrower_count": 0, "_quality": {}}
+                result[group_key] = entry
+            value = float(amount or 0)
+            entry["outstanding_amount"] += value
+            entry["loan_count"] += loans_count
+            code = str(kol) if kol is not None else None
+            quality = entry["_quality"].setdefault(code, {"code": code, "outstanding_amount": 0.0, "loan_count": 0, "borrower_count": 0})
+            quality["outstanding_amount"] += value
+            quality["loan_count"] += loans_count
+            quality["borrower_count"] += borrowers
+        items = list(result.values())
+        lender_counts: dict[str, int] = {}
+        for item in items:
+            lender_counts[item["platform_name"]] = lender_counts.get(item["platform_name"], 0) + 1
+        for item in items:
+            item["lender_count"] = lender_counts[item["platform_name"]]
+            item["lender_share_percent"] = item["outstanding_amount"] / item["platform_outstanding"] * 100 if item["platform_outstanding"] else None
+            item["quality_codes"] = [{**quality, "outstanding_share_percent": quality["outstanding_amount"] / item["outstanding_amount"] * 100 if item["outstanding_amount"] else None}
+                                     for quality in item.pop("_quality").values()]
+            item["borrower_count"] = lender_borrower_counts.get((item["platform_name"], item["_lender_key"]), 0)
+        display_items = []
+        platform_groups: dict[str, list[dict[str, Any]]] = {}
+        for item in items:
+            platform_groups.setdefault(item["platform_name"], []).append(item)
+        for platform, group in platform_groups.items():
+            if len(group) <= 50:
+                display_items.extend(group)
+                continue
+            visible = [item for item in group if (item["lender_share_percent"] or 0) > 1]
+            others = [item for item in group if (item["lender_share_percent"] or 0) <= 1]
+            display_items.extend(visible)
+            if not others:
+                continue
+            keys = [item["_lender_key"] for item in others]
+            borrower_count = db.execute("""SELECT count(DISTINCT borrower_match_key) FROM _lender_scoped
+                WHERE platform_name=? AND lender_key IN (SELECT UNNEST(?::VARCHAR[]))""", [platform, keys]).fetchone()[0]
+            amount = sum(item["outstanding_amount"] for item in others)
+            total = others[0]["platform_outstanding"]
+            qualities: dict[str | None, dict[str, Any]] = {}
+            for item in others:
+                for quality in item["quality_codes"]:
+                    entry = qualities.setdefault(quality["code"], {"code": quality["code"], "outstanding_amount": 0.0, "loan_count": 0})
+                    entry["outstanding_amount"] += quality["outstanding_amount"]
+                    entry["loan_count"] += quality["loan_count"]
+            for quality in qualities.values():
+                quality["outstanding_share_percent"] = quality["outstanding_amount"] / amount * 100 if amount else None
+            display_items.append({"platform_name": platform, "lender_ref": "other", "lender_name": "Lender lainnya",
+                "lender_key_type": "grouped", "grouped_count": len(others), "lender_count": len(group),
+                "outstanding_amount": amount, "platform_outstanding": total,
+                "lender_share_percent": amount / total * 100 if total else None,
+                "loan_count": sum(item["loan_count"] for item in others), "borrower_count": borrower_count,
+                "quality_codes": list(qualities.values())})
+        for item in items:
+            item.pop("_lender_key")
+        return {"status": "complete", "reporting_period": reporting_period.isoformat(), "items": items, "display_items": display_items,
+                "coverage": {"missing_lender_rows": coverage[0], "unassigned_outstanding": float(coverage[1]),
+                             "missing_outstanding_rows": coverage[2]}}
+    finally:
+        db.execute("DROP TABLE IF EXISTS _lender_scoped")
 
 
 @app.get("/api/v1/dashboard/lender-kol-loans")
 def lender_kol_loans(reporting_period: date, platform_name: str, lender_ref: str, offset: int = 0, limit: int = 50):
     offset, limit = max(offset, 0), min(max(limit, 1), 200)
-    distribution = _lender_kol_distribution(reporting_period, json.dumps([platform_name]))
-    target = next((item for item in distribution["display_items"]
-                   if hmac.compare_digest(item["lender_ref"], lender_ref)), None)
-    if target is None:
-        raise HTTPException(404, "Lender tidak ditemukan pada platform dan periode ini.")
     with DB_LOCK, database_connection() as db:
+        distribution = _lender_kol_distribution_db(db, reporting_period, [platform_name])
+        target = next((item for item in distribution["display_items"]
+                       if hmac.compare_digest(item["lender_ref"], lender_ref)), None)
+        if target is None:
+            raise HTTPException(404, "Lender tidak ditemukan pada platform dan periode ini.")
         candidates = db.execute("""WITH keyed AS (SELECT CASE
             WHEN nullif(trim(lender_id),'') IS NOT NULL THEN 'id:' || trim(lender_id)
             WHEN nullif(trim(lender_identity_no),'') IS NOT NULL THEN 'identity:' || trim(lender_identity_no)
@@ -1442,7 +1564,7 @@ def lender_kol_loans(reporting_period: date, platform_name: str, lender_ref: str
 
 @app.get("/api/v1/dashboard/borrower-loans")
 def borrower_loans(reporting_period: date, borrower_key: str, platforms_json: str = "", offset: int = 0, limit: int = 50):
-    if not re.fullmatch(r"[a-f0-9]{64}", borrower_key):
+    if not BORROWER_KEY_RE.fullmatch(borrower_key):
         raise HTTPException(422, "Identitas borrower tidak valid.")
     names = selected_platforms(platforms_json)
     offset, limit = max(offset, 0), min(max(limit, 1), 200)
@@ -1476,20 +1598,16 @@ def borrower_export_result(db, reporting_period: date, names: list[str]):
             bool_or(has_bad_kol) AS has_bad_kol, sum(kol_count) AS per_platform_kol_count,
             bool_or(kol_count>1) AS within_difference,
             count(*) FILTER (WHERE quality_codes IS NOT NULL AND len(quality_codes)>0) AS quality_platforms,
+            len(list_distinct(flatten(list(quality_codes)))) AS code_count,
             list(struct_pack(platform_name := platform_name, quality_codes := quality_codes)) AS platforms
         FROM borrower_platform GROUP BY match_key
-    ), distinct_kols AS (
-        SELECT borrower_match_key AS match_key, count(DISTINCT quality_code) AS code_count
-        FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
-            AND borrower_match_key IS NOT NULL
-        GROUP BY borrower_match_key
     ) SELECT b.borrower_ref, b.borrower_identity_no, b.borrower_name, b.total_amount, b.positive_platforms, b.has_bad_kol,
-        b.within_difference, b.quality_platforms, k.code_count, b.platforms
-    FROM borrower_summary b JOIN distinct_kols k USING(match_key)
+        b.within_difference, b.quality_platforms, b.code_count, b.platforms
+    FROM borrower_summary b
     WHERE (b.positive_platforms>3 OR b.total_amount>100000000 OR b.has_bad_kol
-        OR (b.per_platform_kol_count>0 AND k.code_count>1))
+        OR (b.per_platform_kol_count>0 AND b.code_count>1))
     ORDER BY b.total_amount DESC, b.match_key""",
-        [reporting_period, bool(names), names, reporting_period, bool(names), names])
+        [reporting_period, bool(names), names])
 
 
 @app.post("/api/v1/exports/dashboard")
@@ -1512,13 +1630,15 @@ def export_dashboard(payload: ExportRequest):
     if destination.is_relative_to(DATA_DIR.resolve()):
         raise HTTPException(400, "Simpan ekspor di luar direktori data sesi aplikasi.")
 
-    def safe(value):
-        if isinstance(value, str) and value.lstrip().startswith(('=', '+', '-', '@', '\t', '\r', '\n')):
-            return "'" + value
-        return value
+    header_font = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill(fill_type="solid", fgColor="315C50")
+    title_font_16 = Font(bold=True, size=16, color="FFFFFF")
+    section_font_14 = Font(bold=True, size=14, color="FFFFFF")
+    hero_font_20 = Font(bold=True, size=20, color="FFFFFF")
+    hero_fill = PatternFill(fill_type="solid", fgColor="9F1E22")
 
     def append(sheet, values):
-        sheet.append([safe(value) for value in values])
+        sheet.append([_safe_cell(value) for value in values])
 
     def filter_sheet(workbook, name, headers, header_row=1, preamble=None, table_name=None):
         sheet = workbook.create_sheet(name)
@@ -1527,18 +1647,18 @@ def export_dashboard(payload: ExportRequest):
         for index, row in enumerate(preamble):
             if index == 0 and row and str(row[0]).startswith("Dashboard2"):
                 title = WriteOnlyCell(sheet, value=row[0])
-                title.font = Font(bold=True, size=16, color="FFFFFF")
-                title.fill = PatternFill(fill_type="solid", fgColor="315C50")
+                title.font = title_font_16
+                title.fill = header_fill
                 sheet.append([title, *[None] * (len(row) - 1)])
             else:
                 append(sheet, row)
         header = []
         for value in headers:
             cell = WriteOnlyCell(sheet, value=value)
-            cell.font = Font(bold=True, color="FFFFFF")
-            cell.fill = PatternFill(fill_type="solid", fgColor="315C50")
+            cell.font = header_font
+            cell.fill = header_fill
             header.append(cell)
-        entry = {"sheet": sheet, "headers": headers, "table_name": table_name or re.sub(r"\W", "", name),
+        entry = {"sheet": sheet, "headers": headers, "table_name": table_name or NON_WORD_RE.sub("", name),
                  "header_row": header_row, "last_row": header_row}
         for _ in range(max(0, header_row - 1 - len(preamble))):
             sheet.append([])
@@ -1546,15 +1666,15 @@ def export_dashboard(payload: ExportRequest):
         return entry
 
     def append_filtered(entry, values):
-        append(entry["sheet"], values)
+        entry["sheet"].append([_safe_cell(value) for value in values])
         entry["last_row"] += 1
 
     def write_header(sheet, workbook, headers):
         cells = []
         for value in headers:
             cell = WriteOnlyCell(sheet, value=value)
-            cell.font = Font(bold=True, color="FFFFFF")
-            cell.fill = PatternFill(fill_type="solid", fgColor="315C50")
+            cell.font = header_font
+            cell.fill = header_fill
             cells.append(cell)
         sheet.append(cells)
 
@@ -1593,8 +1713,8 @@ def export_dashboard(payload: ExportRequest):
 
             def dashboard_section(title):
                 cell = WriteOnlyCell(dashboard, value=title)
-                cell.font = Font(bold=True, size=14, color="FFFFFF")
-                cell.fill = PatternFill(fill_type="solid", fgColor="315C50")
+                cell.font = section_font_14
+                cell.fill = header_fill
                 dashboard.append([cell])
                 dashboard_row[0] += 1
 
@@ -1612,8 +1732,8 @@ def export_dashboard(payload: ExportRequest):
                 dashboard_row[0] += 1
 
             title = WriteOnlyCell(dashboard, value="Dashboard")
-            title.font = Font(bold=True, size=20, color="FFFFFF")
-            title.fill = PatternFill(fill_type="solid", fgColor="9F1E22")
+            title.font = hero_font_20
+            title.fill = hero_fill
             dashboard.append([title])
             dashboard_row[0] += 1
             month_names = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"]
@@ -1629,7 +1749,7 @@ def export_dashboard(payload: ExportRequest):
             append(scope, ["Definisi", "TWP90: DPD > 90 / outstanding valid; NPF: KOL 3–5 / outstanding KOL 1–5"])
             append(scope, ["Identitas", "Sheet Dashboard menampilkan NIK sesuai tampilan Dashboard; sheet rincian memakai referensi tersamarkan"])
             summary_columns = ["platform_name", "loan_rows", "outstanding_amount", "twp90_amount", "twp90_percent", "npf_gross_amount", "npf_valid_outstanding", "npf_gross_percent", "missing_dpd_rows", "missing_kol_rows", "missing_amount_rows", "negative_amount_rows"]
-            dashboard_result = dashboard_summary(payload.reporting_period, "")
+            dashboard_result = _dashboard_summary_db(db, payload.reporting_period, [])
             summary_items = [item for item in dashboard_result["platforms"] if not names or item["platform_name"] in names]
             matrix_items = [item for item in dashboard_result["platforms"]
                             if payload.matrix_platforms is None or item["platform_name"] in matrix_names]
@@ -1698,7 +1818,7 @@ def export_dashboard(payload: ExportRequest):
 
             dashboard_section("Persentase Pendanaan Tiap Lender")
             dashboard_row[0] += 1
-            lender_result = lender_kol_distribution(payload.reporting_period, platforms_json)
+            lender_result = _lender_kol_distribution_db(db, payload.reporting_period, names)
             lender_dashboard_items = lender_result["display_items"]
             chart_specs = []
             for platform_index, item in enumerate(summary_items, 1):
@@ -1774,7 +1894,7 @@ def export_dashboard(payload: ExportRequest):
                     if quality_difference: flags.append("KOL berbeda")
                     if within_difference: flags.append("Berbeda dalam platform")
                     if across_difference: flags.append("Berbeda lintas platform")
-                    identity_display = str(borrower_identity) if borrower_identity and re.fullmatch(r"[0-9]{16}", str(borrower_identity)) else "Tidak tersedia"
+                    identity_display = str(borrower_identity) if borrower_identity and NIK_RE.fullmatch(str(borrower_identity)) else "Tidak tersedia"
                     append_dashboard(dashboard_entry, [borrower_name or "Nama tidak tersedia", identity_display,
                         amount, platform_text, ", ".join(flags)])
                     append_filtered(borrower_entry, [borrower_ref, borrower_name, amount, platform_count,
@@ -1791,13 +1911,17 @@ def export_dashboard(payload: ExportRequest):
                 FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
                 ORDER BY platform_name, submission_id, source_row_no""", [payload.reporting_period, bool(names), names])
             evidence_rows, part = 0, 1
+            ev_sheet_append = evidence_entry["sheet"].append
+            safe_cell = _safe_cell
             while batch := cursor.fetchmany(5000):
                 for row in batch:
                     if evidence_rows and evidence_rows % 1_048_575 == 0:
                         part += 1
                         evidence_entry = filter_sheet(workbook, f"Pinjaman {part}", headers)
                         filter_entries.append(evidence_entry)
-                    append_filtered(evidence_entry, row)
+                        ev_sheet_append = evidence_entry["sheet"].append
+                    ev_sheet_append([safe_cell(value) for value in row])
+                    evidence_entry["last_row"] += 1
                     evidence_rows += 1
             finalize_filters(filter_entries)
             finalize_filters(dashboard_tables)
@@ -1853,10 +1977,12 @@ def export_loans_csv(payload: ExportRequest):
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8-sig', newline='', dir=destination.parent, suffix='.csv', delete=False) as temp:
                 temporary = Path(temp.name)
                 writer = csv.writer(temp)
-                writer.writerow(['Platform', 'Lender', 'Borrower', 'Identitas tersamarkan', 'ID pinjaman', 'Kontrak', 'Credit grade', 'DPD', 'Outstanding', 'KOL', 'File sumber', 'Baris sumber', 'Periode'])
+                writerow = writer.writerow
+                safe_cell = _safe_cell
+                writerow(['Platform', 'Lender', 'Borrower', 'Identitas tersamarkan', 'ID pinjaman', 'Kontrak', 'Credit grade', 'DPD', 'Outstanding', 'KOL', 'File sumber', 'Baris sumber', 'Periode'])
                 while batch := cursor.fetchmany(5000):
                     for row in batch:
-                        writer.writerow(["'" + value if isinstance(value, str) and value.lstrip().startswith(('=', '+', '-', '@', '\t', '\r', '\n')) else value for value in row])
+                        writerow([safe_cell(value) for value in row])
                         count += 1
             os.replace(temporary, destination)
             temporary = None
