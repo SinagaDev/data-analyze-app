@@ -1526,7 +1526,7 @@ def export_dashboard(payload: ExportRequest):
         preamble = preamble or []
         for index, row in enumerate(preamble):
             if index == 0 and row and str(row[0]).startswith("Dashboard2"):
-                title = WriteOnlyCell(workbook, value=row[0])
+                title = WriteOnlyCell(sheet, value=row[0])
                 title.font = Font(bold=True, size=16, color="FFFFFF")
                 title.fill = PatternFill(fill_type="solid", fgColor="315C50")
                 sheet.append([title, *[None] * (len(row) - 1)])
@@ -1534,7 +1534,7 @@ def export_dashboard(payload: ExportRequest):
                 append(sheet, row)
         header = []
         for value in headers:
-            cell = WriteOnlyCell(workbook, value=value)
+            cell = WriteOnlyCell(sheet, value=value)
             cell.font = Font(bold=True, color="FFFFFF")
             cell.fill = PatternFill(fill_type="solid", fgColor="315C50")
             header.append(cell)
@@ -1552,7 +1552,7 @@ def export_dashboard(payload: ExportRequest):
     def write_header(sheet, workbook, headers):
         cells = []
         for value in headers:
-            cell = WriteOnlyCell(workbook, value=value)
+            cell = WriteOnlyCell(sheet, value=value)
             cell.font = Font(bold=True, color="FFFFFF")
             cell.fill = PatternFill(fill_type="solid", fgColor="315C50")
             cells.append(cell)
@@ -1592,7 +1592,7 @@ def export_dashboard(payload: ExportRequest):
             dashboard_tables = []
 
             def dashboard_section(title):
-                cell = WriteOnlyCell(workbook, value=title)
+                cell = WriteOnlyCell(dashboard, value=title)
                 cell.font = Font(bold=True, size=14, color="FFFFFF")
                 cell.fill = PatternFill(fill_type="solid", fgColor="315C50")
                 dashboard.append([cell])
@@ -1611,7 +1611,7 @@ def export_dashboard(payload: ExportRequest):
                 append_filtered(entry, values)
                 dashboard_row[0] += 1
 
-            title = WriteOnlyCell(workbook, value="Dashboard")
+            title = WriteOnlyCell(dashboard, value="Dashboard")
             title.font = Font(bold=True, size=20, color="FFFFFF")
             title.fill = PatternFill(fill_type="solid", fgColor="9F1E22")
             dashboard.append([title])
