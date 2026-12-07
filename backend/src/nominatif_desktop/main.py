@@ -46,7 +46,7 @@ JOB_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nominatif-i
 MAX_FILE_BYTES = 500 * 1024 * 1024
 SUPPORTED = {".csv", ".xlsx"}
 TEMP_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
-MONTHS = {"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MEI": 5, "MAY": 5, "JUN": 6, "JUL": 7, "AGU": 8, "AUG": 8, "SEP": 9, "OKT": 10, "OCT": 10, "NOV": 11, "DES": 12, "DEC": 12}
+MONTHS = {"JAN": 1, "JANUARI": 1, "FEB": 2, "FEBRUARI": 2, "MAR": 3, "MARET": 3, "APR": 4, "APRIL": 4, "MEI": 5, "MAY": 5, "JUN": 6, "JUNI": 6, "JUL": 7, "JULI": 7, "AGU": 8, "AGUSTUS": 8, "AUG": 8, "SEP": 9, "SEPTEMBER": 9, "OKT": 10, "OKTOBER": 10, "OCT": 10, "OCTOBER": 10, "NOV": 11, "NOVEMBER": 11, "DES": 12, "DESEMBER": 12, "DEC": 12, "DECEMBER": 12}
 HEADERS = {
     "No": "source_row_no",
     "ID Pemberi Dana": "lender_id", "Nomor Identitas Pemberi Dana": "lender_identity_no", "Nama Pemberi Dana": "lender_name",
@@ -173,14 +173,25 @@ def validate_xlsx_container(path: Path) -> None:
 
 def filename_hint(name: str) -> tuple[str | None, str | None]:
     stem = Path(name).stem
-    match = re.match(r"^(?P<code>[^_]+)_(?P<month>[A-Za-z]{3})(?P<year>\d{2})(?:_|$)", stem)
-    if not match:
+    code_match = re.match(r"^(?P<code>[^_]+)_", stem)
+    if not code_match:
         return None, None
-    month = MONTHS.get(match.group("month").upper())
+    code = code_match.group("code")
+    suffix = stem[code_match.end():]
+    period_match = re.search(r"(?:^|[_\-. ])(?:(?P<month>[A-Za-z]+)[_\-. ]?(?P<year>\d{2}|\d{4})|(?P<year_first>\d{4})[_\-. ]?(?P<month_first>[A-Za-z]+))(?=$|[_\-. ])", suffix)
+    if not period_match:
+        return code, None
+    month = MONTHS.get((period_match.group("month") or period_match.group("month_first")).upper())
+    year_text = period_match.group("year") or period_match.group("year_first")
     if not month:
-        return match.group("code"), None
-    year = 2000 + int(match.group("year"))
-    return match.group("code"), date(year, month, 1).isoformat()
+        return code, None
+    year = int(year_text)
+    if len(year_text) == 2:
+        year += 2000
+    try:
+        return code, date(year, month, 1).isoformat()
+    except ValueError:
+        return code, None
 
 
 def safe_candidate(path_text: str) -> dict[str, Any]:
@@ -1204,7 +1215,7 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
     if not isinstance(selected_criteria, list) or len(selected_criteria) > len(criteria) or any(not isinstance(item, str) or item not in criteria for item in selected_criteria):
         raise HTTPException(status_code=422, detail="Filter borrower tidak dikenal.")
     if selected_criteria:
-        predicates.append("(" + " OR ".join(criteria[item] for item in dict.fromkeys(selected_criteria)) + ")")
+        predicates.append("(" + " AND ".join(criteria[item] for item in dict.fromkeys(selected_criteria)) + ")")
     query = search.strip().casefold()[:100]
     if query:
         predicates.append("(lower(coalesce(b.borrower_name,'')) LIKE ? OR lower(coalesce(b.borrower_ref,'')) LIKE ? OR EXISTS (SELECT 1 FROM current_loans x WHERE x.borrower_match_key=b.match_key AND x.reporting_period=? AND (NOT ? OR x.platform_name IN (SELECT UNNEST(?::VARCHAR[]))) AND (lower(x.platform_name) LIKE ? OR lower(coalesce(x.borrower_identity_no,'')) LIKE ?)))")
@@ -1445,6 +1456,39 @@ def borrower_loans(reporting_period: date, borrower_key: str, platforms_json: st
         "outstanding_amount": str(r[6]) if r[6] is not None else None, "source_file": r[7], "source_row_no": r[8]} for r in rows]}
 
 
+def borrower_export_result(db, reporting_period: date, names: list[str]):
+    return db.execute("""WITH borrower_platform AS (
+        SELECT borrower_match_key AS match_key, platform_name, min(borrower_ref) AS borrower_ref,
+            min(borrower_name) AS borrower_name,
+            sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0) AS amount,
+            count(*) AS loan_count, bool_or(quality_code IN (3,4,5)) AS has_bad_kol,
+            count(DISTINCT quality_code) AS kol_count,
+            list_sort(list_distinct(list(quality_code) FILTER (WHERE quality_code IS NOT NULL))) AS quality_codes
+        FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
+            AND borrower_match_key IS NOT NULL
+        GROUP BY borrower_match_key, platform_name
+    ), borrower_summary AS (
+        SELECT match_key, min(borrower_ref) AS borrower_ref, min(borrower_name) AS borrower_name,
+            sum(amount) AS total_amount, count(*) FILTER (WHERE coalesce(amount,0)>0) AS positive_platforms,
+            bool_or(has_bad_kol) AS has_bad_kol, sum(kol_count) AS per_platform_kol_count,
+            bool_or(kol_count>1) AS within_difference,
+            count(*) FILTER (WHERE quality_codes IS NOT NULL AND len(quality_codes)>0) AS quality_platforms,
+            list(struct_pack(platform_name := platform_name, quality_codes := quality_codes)) AS platforms
+        FROM borrower_platform GROUP BY match_key
+    ), distinct_kols AS (
+        SELECT borrower_match_key AS match_key, count(DISTINCT quality_code) AS code_count
+        FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
+            AND borrower_match_key IS NOT NULL
+        GROUP BY borrower_match_key
+    ) SELECT b.borrower_ref, b.borrower_name, b.total_amount, b.positive_platforms, b.has_bad_kol,
+        b.within_difference, b.quality_platforms, k.code_count, b.platforms
+    FROM borrower_summary b JOIN distinct_kols k USING(match_key)
+    WHERE (b.positive_platforms>3 OR b.total_amount>100000000 OR b.has_bad_kol
+        OR (b.per_platform_kol_count>0 AND k.code_count>1))
+    ORDER BY b.total_amount DESC, b.match_key""",
+        [reporting_period, bool(names), names, reporting_period, bool(names), names])
+
+
 @app.post("/api/v1/exports/dashboard")
 def export_dashboard(payload: ExportRequest):
     from openpyxl import Workbook
@@ -1499,20 +1543,25 @@ def export_dashboard(payload: ExportRequest):
             borrower_sheet = workbook.create_sheet("Borrower")
             borrower_header = ["Identitas tersamarkan", "Nama", "Outstanding", "Jumlah platform positif", ">3 platform", ">100 juta", "KOL 3–5", "KOL berbeda", "Dalam platform", "Lintas platform", "Platform dan KOL"]
             append(borrower_sheet, borrower_header)
-            offset, borrower_rows, borrower_part = 0, 0, 1
-            while True:
-                result = borrower_exposures(payload.reporting_period, limit=200, offset=offset, platforms_json=platforms_json)
-                for item in result["items"]:
+            borrower_rows, borrower_part = 0, 1
+            borrower_cursor = borrower_export_result(db, payload.reporting_period, names)
+            while batch := borrower_cursor.fetchmany(2000):
+                for borrower_ref, borrower_name, amount, platform_count, has_bad_kol, within_difference, quality_platforms, code_count, platform_rows in batch:
                     if borrower_rows and borrower_rows % 1_048_575 == 0:
                         borrower_part += 1
                         borrower_sheet = workbook.create_sheet(f"Borrower {borrower_part}")
                         append(borrower_sheet, borrower_header)
-                    flags = item["criteria_flags"]
-                    append(borrower_sheet, [item["borrower_ref"], item["borrower_name"], item["total_outstanding"], item["platform_count"], flags["platforms_gt3"], flags["outstanding_gt_100m"], flags["kol_3_5"], flags["quality_different"], item["within_platform_difference"], item["across_platform_difference"], '; '.join(f'{p["platform_name"]}: {",".join(map(str, p["quality_codes"]))}' for p in item["platforms"])])
+                    quality_sets = [set(platform["quality_codes"] or []) for platform in platform_rows]
+                    across_difference = any(a != b for i, left in enumerate(quality_sets)
+                                            for right in quality_sets[i + 1:] if left and right
+                                            for a in left for b in right)
+                    quality_difference = bool(within_difference) or across_difference
+                    append(borrower_sheet, [borrower_ref, borrower_name, amount, platform_count,
+                        platform_count > 3, (amount or 0) > 100000000, bool(has_bad_kol), quality_difference,
+                        bool(within_difference), across_difference,
+                        '; '.join(f'{platform["platform_name"]}: {",".join(map(str, platform["quality_codes"] or []))}'
+                                  for platform in platform_rows)])
                     borrower_rows += 1
-                offset += len(result["items"])
-                if not result["items"] or offset >= result["total"]:
-                    break
             evidence = workbook.create_sheet("Pinjaman")
             headers = ["Platform", "Lender", "Borrower", "Identitas tersamarkan", "ID pinjaman", "Kontrak", "Credit grade", "DPD", "Outstanding", "KOL", "File sumber", "Baris sumber", "Periode"]
             append(evidence, headers)

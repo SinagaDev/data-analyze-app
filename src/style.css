@@ -263,7 +263,7 @@ footer { margin-top: 24px; display: flex; justify-content: space-between; gap: 1
 .borrower-pagination { align-items: center; gap: 10px 16px; }
 .borrower-pagination-controls { display: flex; align-items: center; gap: 7px; }
 .borrower-pagination-controls label { display: flex; align-items: center; gap: 6px; color: #75817c; font-size: 10px; }
-.borrower-pagination-controls select { min-height: 34px; padding: 5px 22px 5px 8px; color: #34423d; background: #fff; border: 1px solid #d2ddd6; border-radius: 6px; font-size: 11px; }
+.borrower-pagination-controls select { box-sizing: border-box; width: 64px; min-width: 64px; min-height: 34px; padding: 5px 22px 5px 8px; color: #34423d; background-color: #fff; border: 1px solid #d2ddd6; border-radius: 6px; font-size: 11px; text-align: left; }
 .dashboard-empty { padding: 20px; display: flex; flex-direction: column; gap: 6px; color: #6f7680; font-size: 11px; }
 .dashboard-empty b { color: #41464e; }
 

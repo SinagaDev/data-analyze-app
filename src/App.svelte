@@ -384,6 +384,14 @@
     }
   }
 
+  async function changeBorrowerPageSize(event: Event) {
+    const value = Number((event.currentTarget as HTMLSelectElement).value)
+    if (![20, 50, 100].includes(value)) return
+    borrowerPageSize = value
+    borrowerOffset = 0
+    await applyBorrowerFilters()
+  }
+
   async function moveBorrowerPage(step: number) {
     borrowerOffset = Math.max(0, Math.min(borrowerOffset + step * borrowerPageSize, Math.max(0, borrowerTotal - 1)))
     try {
@@ -718,12 +726,12 @@
       </section>
 
       <section class="analysis-section dashboard-card" aria-label="Borrower berdasarkan exposure dan kualitas KOL">
-        <div class="dashboard-card-heading"><div><div class="eyebrow">BORROWER LINTAS PLATFORM</div><h3>Borrower dengan exposure dan KOL terpilih</h3><p>{borrowerTotal.toLocaleString('id-ID')} borrower memenuhi minimal satu kriteria · data {selectedMonthLabel()}.</p></div></div>
+        <div class="dashboard-card-heading"><div><div class="eyebrow">BORROWER LINTAS PLATFORM</div><h3>Borrower dengan exposure dan KOL terpilih</h3><p>{borrowerTotal.toLocaleString('id-ID')} borrower {borrowerCriteria.length ? 'memenuhi semua kriteria terpilih' : 'memenuhi minimal satu kriteria'} · data {selectedMonthLabel()}.</p></div></div>
         <div class="borrower-filters web-borrower-filters"><label class="borrower-search"><input bind:value={borrowerSearch} onkeydown={(event) => event.key === 'Enter' && applyBorrowerFilters()} placeholder="Cari nama atau NIK…" aria-label="Cari borrower berdasarkan nama atau NIK" /></label><label><input type="checkbox" checked={borrowerCriteria.includes('platforms_gt3')} onchange={(event) => changeBorrowerCriterion('platforms_gt3', event.currentTarget.checked)} />Lebih dari 3 platform</label><label><input type="checkbox" checked={borrowerCriteria.includes('outstanding_gt_100m')} onchange={(event) => changeBorrowerCriterion('outstanding_gt_100m', event.currentTarget.checked)} />Outstanding &gt; Rp100 juta</label><label><input type="checkbox" checked={borrowerCriteria.includes('kol_3_5')} onchange={(event) => changeBorrowerCriterion('kol_3_5', event.currentTarget.checked)} />Memiliki Kol 3–5</label><label><input type="checkbox" checked={borrowerCriteria.includes('quality_different')} onchange={(event) => changeBorrowerCriterion('quality_different', event.currentTarget.checked)} />KOL berbeda</label><button class="secondary" onclick={applyBorrowerFilters}>Cari / filter</button></div>
         {#if borrowers.length}<div class="table-wrap matrix-scroll"><table class="borrower-detail-table"><thead><tr><th>Borrower</th><th>Total outstanding</th><th>Platform dan KOL</th><th>Kriteria terpenuhi</th></tr></thead><tbody>
           {#each borrowers as borrower (borrower.borrower_key)}<tr><td><button class="borrower-name" onclick={() => openEvidence(borrower)}>{borrower.borrower_name || 'Nama tidak tersedia'}</button><small class="borrower-nik">NIK KTP: {borrower.borrower_identity_no ?? 'Tidak tersedia'}</small></td><td class="text-right"><b>{money(borrower.total_outstanding)}</b></td><td><div class="grade-list">{#each borrower.platforms as item (`${borrower.borrower_key}:${item.platform_name}`)}<span class="grade">{item.platform_name}<small>{item.quality_codes.join(', ') || 'KOL tidak tersedia'}</small></span>{/each}</div></td><td>{#if borrower.criteria_flags.platforms_gt3}<span class="flag">&gt;3 platform</span>{/if}{#if borrower.criteria_flags.outstanding_gt_100m}<span class="flag">&gt;Rp100 jt</span>{/if}{#if borrower.criteria_flags.kol_3_5}<span class="flag">KOL 3–5</span>{/if}{#if borrower.criteria_flags.quality_different}<span class="flag">KOL berbeda</span>{/if}{#if borrower.within_platform_difference}<small class="cell-note">Berbeda dalam platform</small>{/if}{#if borrower.across_platform_difference}<small class="cell-note">Berbeda lintas platform</small>{/if}</td></tr>{/each}
         </tbody></table></div>{:else}<div class="dashboard-empty"><b>{borrowerMatchedTotal && !borrowerTotal ? 'Tidak ada borrower yang memenuhi kriteria terpilih' : 'Belum ada borrower yang berhasil dicocokkan'}</b><span>Periksa cakupan dan kelengkapan identitas pada data lokal.</span></div>{/if}
-        <div class="pagination borrower-pagination"><span>Menampilkan {borrowerTotal ? borrowerOffset + 1 : 0}–{Math.min(borrowerOffset + borrowerPageSize, borrowerTotal)} dari {borrowerTotal.toLocaleString('id-ID')} · identitas tidak tersedia: {missingIdentityRows.toLocaleString('id-ID')} baris</span><div class="borrower-pagination-controls"><label>Baris <select aria-label="Jumlah borrower per halaman" bind:value={borrowerPageSize} onchange={() => { borrowerOffset = 0; void applyBorrowerFilters() }}><option value={20}>20</option><option value={50}>50</option><option value={100}>100</option></select></label><button class="secondary" onclick={() => moveBorrowerPage(-1)} disabled={borrowerOffset === 0}>Sebelumnya</button><button class="secondary" onclick={() => moveBorrowerPage(1)} disabled={borrowerOffset + borrowerPageSize >= borrowerTotal}>Berikutnya</button></div></div>
+        <div class="pagination borrower-pagination"><span>Menampilkan {borrowerTotal ? borrowerOffset + 1 : 0}–{Math.min(borrowerOffset + borrowerPageSize, borrowerTotal)} dari {borrowerTotal.toLocaleString('id-ID')} · identitas tidak tersedia: {missingIdentityRows.toLocaleString('id-ID')} baris</span><div class="borrower-pagination-controls"><label>Baris <select aria-label="Jumlah borrower per halaman" value={String(borrowerPageSize)} onchange={changeBorrowerPageSize}><option value="20">20</option><option value="50">50</option><option value="100">100</option></select></label><button class="secondary" onclick={() => moveBorrowerPage(-1)} disabled={borrowerOffset === 0}>Sebelumnya</button><button class="secondary" onclick={() => moveBorrowerPage(1)} disabled={borrowerOffset + borrowerPageSize >= borrowerTotal}>Berikutnya</button></div></div>
       </section>
 
 
