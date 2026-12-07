@@ -1660,8 +1660,7 @@ def export_dashboard(payload: ExportRequest):
             cell.fill = header_fill
             cell.alignment = Alignment(wrap_text=True, vertical="center")
             header.append(cell)
-        entry = {"sheet": sheet, "headers": headers, "table_name": table_name or NON_WORD_RE.sub("", name),
-                 "header_row": header_row, "last_row": header_row}
+        entry = {"sheet": sheet, "headers": headers, "header_row": header_row, "last_row": header_row}
         for _ in range(max(0, header_row - 1 - len(preamble))):
             sheet.append([])
         sheet.append(header)

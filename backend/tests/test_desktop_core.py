@@ -459,7 +459,7 @@ class DesktopCoreTests(unittest.TestCase):
         destination = self.root.parent / f'{uuid4()}.xlsx'
         try:
             result = main.export_dashboard(main.ExportRequest(path=str(destination), reporting_period='2026-10-01', platforms=['A, Inc']))
-            self.assertEqual(result['loan_rows'], 1)
+            self.assertEqual(result['lender_kol_rows'], 1)
             book = load_workbook(destination, read_only=True)
             try: self.assertEqual(list(book['Lender KOL'].values)[1][0], 'A, Inc')
             finally: book.close()
