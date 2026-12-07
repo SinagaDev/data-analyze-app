@@ -14,7 +14,7 @@ platforms = {}
 for artifact_dir, target, pattern in (
     ("macos-arm64", "darwin-aarch64", "*.app.tar.gz"),
     ("macos-x64", "darwin-x86_64", "*.app.tar.gz"),
-    ("windows-x64", "windows-x86_64", "*.nsis.zip"),
+    ("windows-x64", "windows-x86_64", "*-setup.exe"),
 ):
     bundles = list((root / artifact_dir).rglob(pattern))
     if len(bundles) != 1:
