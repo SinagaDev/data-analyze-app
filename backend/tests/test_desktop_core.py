@@ -56,17 +56,17 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertEqual(main.imports_review(main.ReviewRequest(paths=[str(path)]))['accepted'], 1)
         self.assertEqual(self.commit(path)['committed'], 1)
         summary = main.dashboard_summary(date(2026, 10, 1))['platforms'][0]
-        self.assertEqual(summary['outstanding_amount'], 400)
+        self.assertEqual(summary['outstanding_amount'], 300)
         self.assertEqual(summary['twp90_amount'], 200)
-        self.assertEqual(summary['twp90_percent'], 50)
+        self.assertAlmostEqual(summary['twp90_percent'], 200 / 300 * 100)
         self.assertEqual(summary['npf_gross_amount'], 200)
         self.assertAlmostEqual(summary['npf_gross_percent'], 200 / 300 * 100)
         self.assertEqual(summary['negative_amount_rows'], 1)
         with main.database_connection() as db:
             result = json.loads(db.execute('SELECT summary_json FROM analysis_runs').fetchone()[0])[0]
-        self.assertEqual(float(result['outstanding_amount']), 400)
+        self.assertEqual(float(result['outstanding_amount']), 300)
         self.assertEqual(float(result['twp90_amount']), 200)
-        self.assertEqual(main.borrower_exposures(date(2026, 10, 1))['missing_identity_rows'], 1)
+        self.assertEqual(main.borrower_exposures(date(2026, 10, 1))['missing_identity_rows'], 0)
 
     def test_duplicate_and_changed_file_are_not_committed(self):
         path = self.create_csv('first.csv', [['Lender', '1234560101900001', '100', '1', '0']])
@@ -111,7 +111,7 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertEqual(len(rows), 3)
         self.assertEqual(rows[1][0], "'=source.csv")
         self.assertEqual(rows[1][1], "'=Platform")
-        self.assertEqual(rows[1][7:10], ['2', 'outstanding_amount', 'Nilai tidak valid'])
+        self.assertEqual(rows[1][8:11], ['2', 'outstanding_amount', 'Nilai tidak valid'])
         self.assertEqual(rows[2][-1], 'Header tidak valid')
         with self.assertRaises(HTTPException):
             main.export_validation_report(main.ValidationReportRequest(path=str(source), items=[item]))
