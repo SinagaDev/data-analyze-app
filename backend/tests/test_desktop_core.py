@@ -47,6 +47,7 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertEqual(candidate['lender_hint'], '820043')
         self.assertNotIn('platform_hint', candidate)
         self.assertEqual(candidate['message'], 'Periode terdeteksi; pilih platform')
+        self.assertEqual(main.filename_hint('810039_OKT26_OS_2.xlsx'), ('810039', '2026-10-01'))
         with main.database_connection() as db:
             platform_name = db.execute('SELECT platform_name FROM source_files WHERE file_name=?', [path.name]).fetchone()[0]
         self.assertIsNone(platform_name)
