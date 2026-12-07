@@ -360,8 +360,10 @@
       await loadSubmissions()
       candidates = result.items.map(item => ({ ...item, reporting_period: monthValue(item.period_hint), platform_name: '' }))
       selected = new Set(result.items.filter(item => item.status === 'ready').map(item => item.path))
-      statusMessage = `${result.items.length} file ditemukan dari folder publik.`
+      statusMessage = `${result.items.length} file ditemukan dari folder publik. Validasi dan impor dimulai.`
       sharepointUrl = ''
+      if (selected.size) await prepareImport()
+      else statusMessage = `${result.items.length} file ditemukan, tetapi tidak ada file yang siap diproses.`
     } catch (error) { serviceError = error instanceof Error ? error.message : 'Folder tidak dapat diakses.' }
     finally { busy = false }
   }
@@ -402,9 +404,20 @@
       reviewRows = result.items
       const invalid = result.items.filter(item => !item.valid)
       serviceError = ''
-      statusMessage = invalid.length ? `${invalid.length} file tidak dapat diimpor dan dilewati; file lain tetap bisa dilanjutkan.` : result.message
       selected = new Set(result.items.filter(item => item.valid).map(item => item.path))
-      reviewOpen = result.items.length > 0
+      reviewOpen = false
+      candidates = candidates.map(item => {
+        const failed = invalid.find(row => row.path === item.path)
+        return failed ? { ...item, status: 'error', message: failed.errors.join('; ') || 'Validasi file gagal.' } : item
+      })
+      if (!selected.size) {
+        statusMessage = invalid.length
+          ? `${invalid.length} file tidak dapat diimpor. Periksa pesan validasi pada hasil proses.`
+          : 'Tidak ada file yang siap diimpor.'
+        return
+      }
+      await commitImport()
+      if (invalid.length) statusMessage += ` ${invalid.length} file tidak valid dilewati.`
     } catch (error) {
       serviceError = error instanceof Error ? error.message : 'Validasi file gagal.'
     } finally { busy = false }
@@ -525,9 +538,9 @@
 
     {#if view === "upload"}
     <section class="upload-welcome"><div><div class="eyebrow">MULAI DI SINI</div><h2>Tambahkan data nominatif</h2><p>Pilih file, folder beserta subfoldernya, atau tautan folder publik SharePoint. Data diproses lokal di perangkat ini.</p></div><div class="actions"><button class="secondary" onclick={() => discover('files')} disabled={busy}>Pilih file</button><button class="primary" onclick={() => discover('folder')} disabled={busy}>{busy ? 'Memindai…' : 'Pilih folder'}</button></div></section>
-    <section class="sharepoint-entry"><label for="sharepoint-url">Tautan folder SharePoint / OneDrive</label><div class="actions"><input id="sharepoint-url" type="url" bind:value={sharepointUrl} placeholder="Tempel tautan Anyone di sini" /><button class="primary" onclick={discoverSharePoint} disabled={busy || !sharepointUrl.trim()}>{busy ? 'Mengambil…' : 'Ambil file'}</button></div><small>Gunakan tautan folder publik Anyone HTTPS</small></section>
+    <section class="sharepoint-entry"><label for="sharepoint-url">Tautan folder SharePoint / OneDrive</label><div class="actions"><input id="sharepoint-url" type="url" bind:value={sharepointUrl} placeholder="Tempel tautan Anyone di sini" /><button class="primary" onclick={discoverSharePoint} disabled={busy || !sharepointUrl.trim()}>{busy ? 'Memproses…' : 'Proses'}</button></div><small>Gunakan tautan folder publik Anyone HTTPS</small></section>
     {#if candidates.length}
-      <section class="card"><div class="card-head"><div><h3>Tinjau file yang ditemukan</h3><p>Pilih file untuk melanjutkan. Platform dan periode diperiksa sebelum data disimpan.</p></div><button class="primary" onclick={prepareImport} disabled={busy || selected.size === 0}>{busy ? 'Memproses…' : `Tinjau ${selected.size} file`}</button></div>
+      <section class="card"><div class="card-head"><div><h3>File siap diproses</h3><p>Periksa platform dan periode, lalu proses sekali untuk memvalidasi dan menyimpan data.</p></div><button class="primary" onclick={prepareImport} disabled={busy || selected.size === 0}>{busy ? 'Memproses…' : `Proses ${selected.size} file`}</button></div>
         <div class="table-wrap"><table><thead><tr><th></th><th>File</th><th>Sheet</th><th>Header / pemetaan</th><th>Bagian yang diganti</th><th>Perkiraan platform</th><th>Periode</th><th>Ukuran</th><th>Status</th></tr></thead><tbody>
           {#each candidates as item (item.path)}<tr><td><input type="checkbox" checked={selected.has(item.path)} disabled={item.status !== 'ready'} onchange={() => toggle(item.path)} aria-label={`Pilih ${item.file_name}`} /></td><td><strong>{item.file_name}</strong><small>{item.relative_path}</small></td><td>{#if item.sheets?.length}<select class="meta-input" bind:value={item.selected_sheet} onchange={() => { item.header_row = undefined; item.column_mapping = undefined }} aria-label={`Sheet ${item.file_name}`}><option value="">Otomatis</option>{#each item.sheets as sheet}<option value={sheet}>{sheet}</option>{/each}</select>{:else}—{/if}</td><td><button class="secondary" onclick={() => openMapping(item)} disabled={busy || item.status !== "ready"}>{item.header_row ? `Header ${item.header_row}` : "Otomatis / atur"}</button></td><td><select class="meta-input" bind:value={item.replaces_submission_id} onchange={() => chooseReplacement(item)} aria-label={`Bagian yang diganti ${item.file_name}`}><option value="">Bagian baru</option>{#each submissions.filter(sub => sub.status === "committed") as sub}<option value={sub.submission_id}>{sub.file_name} · {sub.platform_name} · {sub.reporting_period.slice(0,7)}</option>{/each}</select></td><td><input class="meta-input" bind:value={item.platform_name} placeholder={item.platform_hint ?? 'Pilih platform'} aria-label={`Platform ${item.file_name}`} /></td><td><input class="meta-input month" type="month" bind:value={item.reporting_period} aria-label={`Periode ${item.file_name}`} /></td><td>{(item.size_bytes / 1024 / 1024).toFixed(1)} MB</td><td><span class:good={item.status === 'ready'} class="pill">{item.message ?? item.status}</span></td></tr>{/each}
         </tbody></table></div>
