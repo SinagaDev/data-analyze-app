@@ -526,9 +526,9 @@
   <main class="update-gate" aria-live="polite">
     <div class="eyebrow">NOMINATIF ANALYST / PEMBARUAN</div>
     {#if updateStatus === 'checking'}
-      <h1>Memeriksa pembaruan</h1><p>Aplikasi memeriksa versi terbaru sebelum dibuka</p>
+      <h1>Memeriksa pembaruan wajib</h1><p>Aplikasi memastikan versi terbaru sebelum dibuka</p>
     {:else if updateStatus === 'installing'}
-      <h1>Memasang pembaruan</h1><p>{updateProgress || 'Mengunduh dan memasang versi terbaru'}</p>
+      <h1>Pembaruan wajib sedang dipasang</h1><p>{updateProgress || 'Mengunduh dan memasang versi terbaru sebelum aplikasi dibuka'}</p>
     {:else}
       <h1>Pemeriksaan pembaruan gagal</h1><p>{updateError}</p><p>Aplikasi tetap terkunci sampai status pembaruan dapat dipastikan</p><button class="primary" onclick={checkForUpdates}>Coba lagi</button>
     {/if}
