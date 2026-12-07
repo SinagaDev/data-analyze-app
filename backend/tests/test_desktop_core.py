@@ -57,7 +57,11 @@ class DesktopCoreTests(unittest.TestCase):
             for row in rows:
                 db.execute("""INSERT INTO submissions(submission_id,file_id,reporting_period,platform_name,sha256,source_rows,accepted_rows,status)
                               VALUES (?,?,?,?,?,1,1,'committed')""", [row[0], str(uuid4()), row[16], row[2], str(uuid4())])
-            db.executemany('INSERT INTO loans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', rows)
+            db.executemany('''INSERT INTO loans (
+                submission_id, source_row_no, platform_name, lender_id, lender_identity_no, lender_name,
+                borrower_match_key, borrower_ref, borrower_name, loan_id, contract_no, credit_grade,
+                days_past_due, outstanding_amount, quality_code, source_file, reporting_period
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''', rows)
 
     def test_import_formula_boundaries_and_analysis_agree(self):
         path = self.create_csv('001_OKT26.csv', [
