@@ -64,6 +64,11 @@
   let selected = new Set<string>()
   let storage: { location: string; used_bytes: number; free_bytes: number } | null = null
   let dashboardMonth = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`
+  let periodPickerOpen = false
+  let periodPickerYear = new Date().getFullYear()
+  const monthNames = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember']
+  const selectedMonthNumber = () => Number(dashboardMonth.split('-')[1]) - 1
+  const selectedMonthLabel = () => `${monthNames[selectedMonthNumber()]} ${dashboardMonth.slice(0, 4)}`
   const monthValue = (value: string | null | undefined) => value && /^\d{4}-\d{2}/.test(value) ? value.slice(0, 7) : ''
   type Summary = { reporting_period: string; platforms: { platform_name: string; loan_rows: number; outstanding_amount: number | null; twp90_amount: number | null; twp90_percent: number | null; npf_gross_amount: number | null; npf_valid_outstanding: number | null; npf_gross_percent: number | null; missing_dpd_rows: number; missing_kol_rows: number; missing_amount_rows: number; negative_amount_rows: number }[] }
   let dashboard: Summary | null = null
@@ -267,6 +272,27 @@
     borrowerOffset = 0
     selectedPlatforms = []
     await refreshDashboard()
+  }
+
+  function togglePeriodPicker() {
+    if (!periodPickerOpen) periodPickerYear = Number(dashboardMonth.slice(0, 4))
+    periodPickerOpen = !periodPickerOpen
+  }
+
+  function selectDashboardMonth(monthIndex: number) {
+    dashboardMonth = `${periodPickerYear}-${String(monthIndex + 1).padStart(2, '0')}`
+    periodPickerOpen = false
+    void changeDashboardMonth()
+  }
+
+  function selectCurrentMonth() {
+    const now = new Date()
+    periodPickerYear = now.getFullYear()
+    selectDashboardMonth(now.getMonth())
+  }
+
+  function closePeriodPickerOutside(event: PointerEvent) {
+    if (periodPickerOpen && event.target instanceof Element && !event.target.closest('.period-picker-wrap')) periodPickerOpen = false
   }
 
   function stepDashboardMonth(offset: number) {
@@ -498,6 +524,7 @@
 </script>
 
 <svelte:head><title>Nominatif Analyst</title></svelte:head>
+<svelte:window onpointerdown={closePeriodPickerOutside} />
 
 {#if updateStatus !== 'ready'}
   <main class="update-gate" aria-live="polite">
@@ -547,7 +574,8 @@
       </section>
     {:else}<section class="upload-options"><article><span>01</span><h3>File nominatif</h3><p>Pilih satu atau beberapa CSV/XLSX</p><button class="secondary" onclick={() => discover('files')} disabled={busy}>Jelajahi file</button></article><article><span>02</span><h3>Folder laporan</h3><p>Pindai folder dan subfolder</p><button class="secondary" onclick={() => discover('folder')} disabled={busy}>Pilih folder</button></article><article><span>03</span><h3>SharePoint</h3><p>Masukkan tautan folder Anyone HTTPS</p></article></section>{/if}
     {:else if view === "dashboard"}
-    <section class="dashboard-scope" aria-label="Cakupan analisis"><div class="scope-period"><span class="eyebrow">PERIODE LAPORAN</span><div class="period-control"><button class="period-step" aria-label="Bulan sebelumnya" onclick={() => stepDashboardMonth(-1)} disabled={busy}><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m12.5 4.5-5 5.5 5 5.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button><label class="month-label"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="3" y="5" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M6.5 3v4M13.5 3v4M3 8.5h14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg><input type="month" bind:value={dashboardMonth} onchange={changeDashboardMonth} aria-label="Periode laporan" /></label><button class="period-step" aria-label="Bulan berikutnya" onclick={() => stepDashboardMonth(1)} disabled={busy}><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m7.5 4.5 5 5.5-5 5.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div><div class="scope-meta"><span>Tiap bulan dihitung terpisah</span><small>{latestRun?.status === 'stale' ? 'Hasil lama kedaluwarsa; jalankan analisis kembali.' : latestRun?.completed_at ? `Analisis terakhir: ${new Date(latestRun.completed_at).toLocaleString('id-ID')}` : 'Belum ada analisis untuk cakupan terpilih'}</small>{#if latestRun}<button class="link-button" onclick={showAnalysisDetail}>Lihat input</button>{/if}</div></div><div class="actions"><button class="primary" onclick={startAnalysis} disabled={busy || !serviceReady} aria-busy={busy}>{busy ? 'Menganalisis…' : 'Jalankan analisis'}</button><button class="secondary" onclick={() => exportDashboard('xlsx')} disabled={busy || !serviceReady}>Ekspor XLSX</button><button class="secondary" onclick={() => exportDashboard('csv')} disabled={busy || !serviceReady}>Ekspor pinjaman CSV</button></div></section>
+    <section class="dashboard-scope" aria-label="Cakupan analisis"><div class="scope-period"><span class="eyebrow">BULAN LAPORAN</span><div class="period-picker-wrap"><button class="period-trigger" aria-label="Bulan laporan dashboard" aria-expanded={periodPickerOpen} aria-haspopup="dialog" onclick={togglePeriodPicker}><span>{selectedMonthLabel()}</span><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5 7.5 5 5 5-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      {#if periodPickerOpen}<div class="month-picker" role="dialog" aria-label="Pilih periode"><div class="month-picker-head"><div><span class="eyebrow">PILIH PERIODE</span><strong>{periodPickerYear}</strong></div><div class="month-year-actions"><button aria-label="Tahun sebelumnya" onclick={() => periodPickerYear -= 1}><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m12 4-6 6 6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button><button aria-label="Tahun berikutnya" onclick={() => periodPickerYear += 1}><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m8 4 6 6-6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div></div><div class="month-grid">{#each monthNames as month, index}<button class:selected={periodPickerYear === Number(dashboardMonth.slice(0, 4)) && index === selectedMonthNumber()} aria-pressed={periodPickerYear === Number(dashboardMonth.slice(0, 4)) && index === selectedMonthNumber()} onclick={() => selectDashboardMonth(index)}>{month}</button>{/each}</div><div class="month-picker-foot"><span>{selectedMonthLabel()}</span><button onclick={selectCurrentMonth}>Bulan ini</button></div></div>{/if}</div><div class="scope-meta"><span>Tiap bulan dihitung terpisah</span><small>{latestRun?.status === 'stale' ? 'Hasil lama kedaluwarsa; jalankan analisis kembali.' : latestRun?.completed_at ? `Analisis terakhir: ${new Date(latestRun.completed_at).toLocaleString('id-ID')}` : 'Belum ada analisis untuk cakupan terpilih'}</small>{#if latestRun}<button class="link-button" onclick={showAnalysisDetail}>Lihat input</button>{/if}</div></div><div class="actions"><button class="primary" onclick={startAnalysis} disabled={busy || !serviceReady} aria-busy={busy}>{busy ? 'Menganalisis…' : 'Jalankan analisis'}</button><button class="secondary" onclick={() => exportDashboard('xlsx')} disabled={busy || !serviceReady}>Ekspor XLSX</button><button class="secondary" onclick={() => exportDashboard('csv')} disabled={busy || !serviceReady}>Ekspor pinjaman CSV</button></div></section>
     <section class="analysis-section"><div class="section-heading"><div><h2>Platform dalam tampilan dan ekspor</h2><p>Tanpa pilihan, semua platform ditampilkan. Pilih satu atau beberapa platform untuk membatasi hasil empat skenario.</p></div><button class="secondary" onclick={() => { selectedPlatforms = []; borrowerOffset = 0; refreshDashboard() }} disabled={!availablePlatforms.length}>Pilih semua</button></div><div class="borrower-filters">{#if availablePlatforms.length}<select multiple bind:value={selectedPlatforms} onchange={() => { borrowerOffset = 0; refreshDashboard() }} aria-label="Pilih platform">{#each availablePlatforms as platform}<option value={platform}>{platform}</option>{/each}</select>{:else}<p class="filter-empty">Belum ada platform untuk periode {dashboardMonth}.</p>{/if}</div></section>
     {#if dashboard?.platforms.length}
       <section class="metric-grid">{#each dashboard.platforms as platform (platform.platform_name)}
