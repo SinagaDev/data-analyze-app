@@ -11,12 +11,14 @@ repository = sys.argv[3]
 version = tag.removeprefix("v")
 platforms = {}
 
-for artifact_dir, target, pattern in (
-    ("macos-arm64", "darwin-aarch64", "*.app.tar.gz"),
-    ("macos-x64", "darwin-x86_64", "*.app.tar.gz"),
-    ("windows-x64", "windows-x86_64", "*-setup.exe"),
+for artifact_dir, target, pattern, required in (
+    ("macos-arm64", "darwin-aarch64", "*.app.tar.gz", True),
+    ("macos-x64", "darwin-x86_64", "*.app.tar.gz", False),
+    ("windows-x64", "windows-x86_64", "*-setup.exe", True),
 ):
     bundles = list((root / artifact_dir).rglob(pattern))
+    if not bundles and not required:
+        continue
     if len(bundles) != 1:
         raise SystemExit(f"Expected one updater bundle for {target}; found {len(bundles)}")
     bundle = bundles[0]
