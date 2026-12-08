@@ -571,7 +571,7 @@
       hasSessionData = true
       cancelRequested = false
       reviewOpen = false
-      type ImportResult = { committed: number; failed: number; cancelled: number; items: { file_name: string; status: string; message?: string; rows?: number }[] }
+      type ImportResult = { committed: number; failed: number; cancelled: number; analysis_periods?: string[]; items: { file_name: string; status: string; message?: string; rows?: number }[] }
       let result: ImportResult
       while (true) {
         const job = await api<{ status: string; completed: number; total: number; current_file: string | null; error: string | null; result: ImportResult | null }>(`/jobs/${started.job_id}`)
@@ -580,7 +580,16 @@
         if ((job.status === 'completed' || job.status === 'cancelled') && job.result) { result = job.result; break }
         await new Promise(resolve => setTimeout(resolve, 500))
       }
-      if (result.committed) hasSessionData = true
+      if (result.committed) {
+        hasSessionData = true
+        const importedMonth = (result.analysis_periods ?? []).map(monthValue).filter(Boolean).sort().pop()
+        if (importedMonth) {
+          dashboardMonth = importedMonth
+          selectedPlatforms = []
+          dashboardMatrixPlatforms = []
+          borrowerOffset = 0
+        }
+      }
       statusMessage = `${result.committed} file tersimpan · ${result.failed} file dilewati · ${result.cancelled} dibatalkan. ${result.items.filter(item => item.status === 'committed').map(item => `${item.file_name}: ${item.rows} baris`).join(' · ')}`
       const committedPaths = new Set(files.filter((_, index) => result.items[index]?.status === 'committed').map(item => item.path))
       candidates = candidates.filter(item => !committedPaths.has(item.path))
