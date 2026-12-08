@@ -539,6 +539,35 @@ class DesktopCoreTests(unittest.TestCase):
         with self.assertRaises(HTTPException):
             main.lender_kol_loans(date(2026, 10, 1), 'B', lender['lender_ref'])
 
+    def test_lender_grouping_merges_name_variants_and_maps_ljk_codes(self):
+        from uuid import uuid4
+        rows = [
+            (str(uuid4()), 1, 'A', 'l-1', 'id-1', 'Fermion Fund III', 'b-1', '••••0001', 'Borrower 1',
+             'loan-1', None, None, 0, 300, 1, 'part.csv', date(2026, 10, 1)),
+            (str(uuid4()), 2, 'A', 'l-2', 'id-2', '  fermion  fund iii ', 'b-1', '••••0001', 'Borrower 1',
+             'loan-2', None, None, 0, 100, 1, 'part.csv', date(2026, 10, 1)),
+            (str(uuid4()), 3, 'A', 'l-3', None, '000542', 'b-2', '••••0002', 'Borrower 2',
+             'loan-3', None, None, 0, 200, 1, 'part.csv', date(2026, 10, 1)),
+            (str(uuid4()), 4, 'A', 'l-4', None, 'JAGO', 'b-3', '••••0003', 'Borrower 3',
+             'loan-4', None, None, 0, 150, 2, 'part.csv', date(2026, 10, 1)),
+            (str(uuid4()), 5, 'A', 'l-5', None, '542', 'b-2', '••••0002', 'Borrower 2',
+             'loan-5', None, None, 0, 50, 1, 'part.csv', date(2026, 10, 1)),
+            (str(uuid4()), 6, 'A', 'l-6', None, '000050', 'b-4', '••••0004', 'Borrower 4',
+             'loan-6', None, None, 0, 200, 1, 'part.csv', date(2026, 10, 1)),
+        ]
+        self.insert_loans(rows)
+        distribution = main.lender_kol_distribution(date(2026, 10, 1))
+        by_name = {item['lender_name']: item for item in distribution['items']}
+        self.assertEqual(set(by_name), {'Fermion Fund III', 'PT BANK JAGO Tbk', 'PT Standard Chartered Bank'})
+        self.assertEqual(by_name['Fermion Fund III']['outstanding_amount'], 400)
+        self.assertEqual(by_name['Fermion Fund III']['loan_count'], 2)
+        self.assertEqual(by_name['Fermion Fund III']['borrower_count'], 1)
+        self.assertEqual(by_name['PT BANK JAGO Tbk']['outstanding_amount'], 400)
+        self.assertEqual(by_name['PT BANK JAGO Tbk']['loan_count'], 3)
+        self.assertEqual(by_name['PT BANK JAGO Tbk']['borrower_count'], 2)
+        jago_loans = main.lender_kol_loans(date(2026, 10, 1), 'A', by_name['PT BANK JAGO Tbk']['lender_ref'])
+        self.assertEqual(jago_loans['total'], 3)
+
     def test_csv_export_scopes_rows_and_protects_source(self):
         from uuid import uuid4
         first = self.create_csv('first.csv', [['=formula', '1234560101900001', '100', '1', '0']])

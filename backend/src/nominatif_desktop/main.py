@@ -32,6 +32,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
+from nominatif_desktop.ljk_mapping import resolve_lender
+
 
 DATA_DIR = Path(os.environ.get("NOMINATIF_DATA_DIR", Path.home() / ".local" / "share" / "nominatif-analyst"))
 SESSION_DIR = DATA_DIR / "session"
@@ -1419,43 +1421,56 @@ def _lender_kol_distribution(reporting_period: date, platforms_json: str):
         return _lender_kol_distribution_db(db, reporting_period, names)
 
 
+def _populate_lender_lookup(db, reporting_period: date, names: list[str]) -> None:
+    scope_params = [reporting_period, bool(names), names]
+    distinct_lenders = db.execute("""SELECT DISTINCT
+        nullif(trim(lender_name), ''),
+        nullif(trim(lender_id), ''),
+        nullif(trim(lender_identity_no), '')
+        FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))""",
+        scope_params).fetchall()
+    db.execute("""CREATE OR REPLACE TEMP TABLE _lender_lookup (
+        raw_name VARCHAR, raw_id VARCHAR, raw_ident VARCHAR,
+        lender_key VARCHAR, key_type VARCHAR, resolved_name VARCHAR
+    )""")
+    if distinct_lenders:
+        db.executemany(
+            "INSERT INTO _lender_lookup VALUES (?, ?, ?, ?, ?, ?)",
+            [(tname, tid, tident, *resolve_lender(tname, tid, tident)) for tname, tid, tident in distinct_lenders],
+        )
+
+
 def _lender_kol_distribution_db(db, reporting_period: date, names: list[str]):
     scope_params = [reporting_period, bool(names), names]
+    _populate_lender_lookup(db, reporting_period, names)
     db.execute("""CREATE OR REPLACE TEMP TABLE _lender_scoped AS
-        WITH base AS (
-            SELECT platform_name, borrower_match_key, lender_id, lender_name, quality_code, outstanding_amount,
-                nullif(trim(lender_id),'') AS tid,
-                nullif(trim(lender_identity_no),'') AS tident,
-                nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') AS tname
-            FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
-        )
-        SELECT platform_name, borrower_match_key, lender_id, lender_name, quality_code, outstanding_amount,
-            CASE WHEN tid IS NOT NULL THEN 'id:' || tid
-                 WHEN tident IS NOT NULL THEN 'identity:' || tident
-                 WHEN tname IS NOT NULL THEN 'name:' || tname
-                 ELSE 'unassigned' END AS lender_key,
-            CASE WHEN tid IS NOT NULL THEN 'id'
-                 WHEN tident IS NOT NULL THEN 'identity'
-                 WHEN tname IS NOT NULL THEN 'name'
-                 ELSE 'unassigned' END AS key_type
-        FROM base""", scope_params)
+        SELECT c.platform_name, c.borrower_match_key, c.quality_code, c.outstanding_amount,
+            l.lender_key, l.key_type, l.resolved_name AS lender_name
+        FROM current_loans c
+        JOIN _lender_lookup l
+          ON nullif(trim(c.lender_name), '') IS NOT DISTINCT FROM l.raw_name
+         AND nullif(trim(c.lender_id), '') IS NOT DISTINCT FROM l.raw_id
+         AND nullif(trim(c.lender_identity_no), '') IS NOT DISTINCT FROM l.raw_ident
+        WHERE c.reporting_period=? AND (NOT ? OR c.platform_name IN (SELECT UNNEST(?::VARCHAR[])))""",
+        scope_params)
+    db.execute("DROP TABLE IF EXISTS _lender_lookup")
     try:
         platform_totals = {row[0]: row[1] for row in db.execute("""SELECT platform_name, sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0)
             FROM _lender_scoped GROUP BY platform_name""").fetchall()}
         lender_borrower_counts = {(row[0], row[1]): row[2] for row in db.execute("""SELECT platform_name, lender_key, count(DISTINCT borrower_match_key)
             FROM _lender_scoped GROUP BY platform_name, lender_key""").fetchall()}
-        rows = db.execute("""SELECT platform_name, lender_key, lender_id, lender_name, key_type, quality_code,
+        rows = db.execute("""SELECT platform_name, lender_key, lender_name, key_type, quality_code,
             sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0), count(*), count(DISTINCT borrower_match_key)
-            FROM _lender_scoped GROUP BY platform_name, lender_key, lender_id, lender_name, key_type, quality_code
-            ORDER BY platform_name, lender_name, lender_key, quality_code""").fetchall()
+            FROM _lender_scoped GROUP BY platform_name, lender_key, lender_name, key_type, quality_code
+            ORDER BY platform_name, sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0) DESC NULLS LAST, lender_name, lender_key, quality_code""").fetchall()
         coverage = db.execute("""SELECT count(*) FILTER (WHERE key_type = 'unassigned') AS missing_lender_rows,
             coalesce(sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0 AND key_type = 'unassigned'), 0) AS unassigned_outstanding,
             count(*) FILTER (WHERE outstanding_amount IS NULL) AS missing_outstanding_rows
             FROM _lender_scoped""").fetchone()
         result: dict[tuple[str, str], dict[str, Any]] = {}
-        for platform, key, lender_id, lender_name, key_type, kol, amount, loans_count, borrowers in rows:
+        for platform, key, lender_name, key_type, kol, amount, loans_count, borrowers in rows:
             platform_total = platform_totals.get(platform) or 0
-            label = lender_name or lender_id or "Pemberi dana tidak tercantum"
+            label = lender_name or "Pemberi dana tidak tercantum"
             group_key = (platform, key)
             entry = result.get(group_key)
             if entry is None:
@@ -1532,37 +1547,41 @@ def lender_kol_loans(reporting_period: date, platform_name: str, lender_ref: str
                        if hmac.compare_digest(item["lender_ref"], lender_ref)), None)
         if target is None:
             raise HTTPException(404, "Lender tidak ditemukan pada platform dan periode ini.")
-        candidates = db.execute("""WITH keyed AS (SELECT CASE
-            WHEN nullif(trim(lender_id),'') IS NOT NULL THEN 'id:' || trim(lender_id)
-            WHEN nullif(trim(lender_identity_no),'') IS NOT NULL THEN 'identity:' || trim(lender_identity_no)
-            WHEN nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NOT NULL
-                THEN 'name:' || regexp_replace(lower(trim(lender_name)),'[^[:alnum:]]','','g')
-            ELSE 'unassigned' END AS lender_key, outstanding_amount FROM current_loans
-            WHERE reporting_period=? AND platform_name=?)
-            SELECT lender_key, sum(outstanding_amount) FILTER (WHERE outstanding_amount>=0) FROM keyed GROUP BY lender_key""",
-            [reporting_period, platform_name]).fetchall()
-        total = db.execute("SELECT sum(outstanding_amount) FILTER (WHERE outstanding_amount>=0) FROM current_loans WHERE reporting_period=? AND platform_name=?",
-                           [reporting_period, platform_name]).fetchone()[0] or 0
-        referenced = {key for key, _ in candidates if hmac.compare_digest(
-            hmac.new(MATCH_KEY, f"{platform_name}\0{key}".encode("utf-8"), hashlib.sha256).hexdigest()[:16], lender_ref)}
-        if target["lender_key_type"] == "grouped":
-            keys = [key for key, amount in candidates if total and (float(amount or 0) / float(total) * 100) <= 1]
-        else:
-            keys = list(referenced)
-        if not keys:
-            raise HTTPException(404, "Lender tidak ditemukan pada platform dan periode ini.")
-        where = """reporting_period=? AND platform_name=? AND
-            (CASE WHEN nullif(trim(lender_id),'') IS NOT NULL THEN 'id:' || trim(lender_id)
-             WHEN nullif(trim(lender_identity_no),'') IS NOT NULL THEN 'identity:' || trim(lender_identity_no)
-             WHEN nullif(regexp_replace(lower(trim(coalesce(lender_name,''))),'[^[:alnum:]]','','g'),'') IS NOT NULL
-                THEN 'name:' || regexp_replace(lower(trim(lender_name)),'[^[:alnum:]]','','g')
-             ELSE 'unassigned' END) IN (SELECT UNNEST(?::VARCHAR[]))"""
-        params = [reporting_period, platform_name, keys]
-        total = db.execute(f"SELECT count(*) FROM current_loans WHERE {where}", params).fetchone()[0]
-        rows = db.execute(f"""SELECT borrower_name, borrower_ref, loan_id, contract_no, quality_code,
-            outstanding_amount, source_file, source_row_no FROM current_loans WHERE {where}
-            ORDER BY borrower_name, source_file, source_row_no LIMIT ? OFFSET ?""",
-            [*params, limit, offset]).fetchall()
+        _populate_lender_lookup(db, reporting_period, [platform_name])
+        try:
+            candidates = db.execute("""SELECT l.lender_key, sum(c.outstanding_amount) FILTER (WHERE c.outstanding_amount>=0)
+                FROM current_loans c
+                JOIN _lender_lookup l
+                  ON nullif(trim(c.lender_name), '') IS NOT DISTINCT FROM l.raw_name
+                 AND nullif(trim(c.lender_id), '') IS NOT DISTINCT FROM l.raw_id
+                 AND nullif(trim(c.lender_identity_no), '') IS NOT DISTINCT FROM l.raw_ident
+                WHERE c.reporting_period=? AND c.platform_name=?
+                GROUP BY l.lender_key""",
+                [reporting_period, platform_name]).fetchall()
+            total = db.execute("SELECT sum(outstanding_amount) FILTER (WHERE outstanding_amount>=0) FROM current_loans WHERE reporting_period=? AND platform_name=?",
+                               [reporting_period, platform_name]).fetchone()[0] or 0
+            referenced = {key for key, _ in candidates if hmac.compare_digest(
+                hmac.new(MATCH_KEY, f"{platform_name}\0{key}".encode("utf-8"), hashlib.sha256).hexdigest()[:16], lender_ref)}
+            if target["lender_key_type"] == "grouped":
+                keys = [key for key, amount in candidates if total and (float(amount or 0) / float(total) * 100) <= 1]
+            else:
+                keys = list(referenced)
+            if not keys:
+                raise HTTPException(404, "Lender tidak ditemukan pada platform dan periode ini.")
+            where = """c.reporting_period=? AND c.platform_name=? AND l.lender_key IN (SELECT UNNEST(?::VARCHAR[]))"""
+            join_sql = """FROM current_loans c
+                JOIN _lender_lookup l
+                  ON nullif(trim(c.lender_name), '') IS NOT DISTINCT FROM l.raw_name
+                 AND nullif(trim(c.lender_id), '') IS NOT DISTINCT FROM l.raw_id
+                 AND nullif(trim(c.lender_identity_no), '') IS NOT DISTINCT FROM l.raw_ident"""
+            params = [reporting_period, platform_name, keys]
+            total = db.execute(f"SELECT count(*) {join_sql} WHERE {where}", params).fetchone()[0]
+            rows = db.execute(f"""SELECT c.borrower_name, c.borrower_ref, c.loan_id, c.contract_no, c.quality_code,
+                c.outstanding_amount, c.source_file, c.source_row_no {join_sql} WHERE {where}
+                ORDER BY c.borrower_name, c.source_file, c.source_row_no LIMIT ? OFFSET ?""",
+                [*params, limit, offset]).fetchall()
+        finally:
+            db.execute("DROP TABLE IF EXISTS _lender_lookup")
     return {"items": [{"borrower_name": row[0], "borrower_ref": row[1], "loan_id": row[2], "contract_no": row[3],
              "quality_code": row[4], "outstanding_amount": str(row[5]) if row[5] is not None else None,
              "source_file": row[6], "source_row_no": row[7]} for row in rows],
