@@ -73,6 +73,15 @@ HEADERS = {
 REQUIRED_HEADERS = {"lender_name", "borrower_identity_no", "outstanding_amount"}
 HAPUS_BUKU_RE = re.compile(r"hapus[\s_-]*buku|write[\s_-]*off", re.IGNORECASE)
 NIK_RE = re.compile(r"[0-9]{16}")
+KOL_TEXT_CODES = {
+    "lancar": 1,
+    "dalam perhatian khusus": 2,
+    "dalam perhatian khusus dpk": 2,
+    "dpk": 2,
+    "kurang lancar": 3,
+    "diragukan": 4,
+    "macet": 5,
+}
 ID_NUM_RE = re.compile(r"[+-]?(?:\d+|\d{1,3}(?:\.\d{3})+)(?:,\d+)?")
 EN_NUM_RE = re.compile(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?")
 GROUP_COMMA_RE = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+")
@@ -956,6 +965,10 @@ def parse_dpd(value: Any, locale: str = 'auto') -> int | None:
 
 
 def parse_kol(value: Any, locale: str = 'auto') -> int | None:
+    if isinstance(value, str):
+        label = re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
+        if label in KOL_TEXT_CODES:
+            return KOL_TEXT_CODES[label]
     parsed = parse_number(value, locale)
     return int(parsed) if parsed in (1, 2, 3, 4, 5) else None
 
