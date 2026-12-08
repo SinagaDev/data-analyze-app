@@ -700,18 +700,14 @@ def imports_review(payload: ReviewRequest):
                                     warn(row_no, field, "Nilai tidak valid dan akan tetap kosong")
                             identity_value = values[idx_identity] if idx_identity is not None and idx_identity < n_vals else None
                             if isinstance(identity_value, (int, float)):
-                                result["accepted_rows"] -= 1
-                                result["skipped_rows"] += 1
-                                warn(row_no, "borrower_identity_no", "Baris dilewati: identitas berupa angka; nol awal mungkin sudah hilang di workbook")
+                                warn(row_no, "borrower_identity_no", "Identitas berupa angka; baris tetap diimpor, tetapi mungkin tidak dapat dicocokkan lintas platform")
                             elif identity_value not in (None, ""):
                                 birth_raw = values[idx_birth_date] if idx_birth_date is not None and idx_birth_date < n_vals else None
                                 if not borrower_identity_hash(
                                     str(identity_value),
                                     str(birth_raw) if birth_raw not in (None, "") else None,
                                 )[0]:
-                                    result["accepted_rows"] -= 1
-                                    result["skipped_rows"] += 1
-                                    warn(row_no, "borrower_identity_no", "Baris dilewati: identitas tidak valid dan tidak dapat dicocokkan lintas platform")
+                                    warn(row_no, "borrower_identity_no", "Identitas tidak valid; baris tetap diimpor, tetapi tidak dapat dicocokkan lintas platform")
                     if not result["source_rows"]:
                         result["errors"].append("Tidak ada baris data setelah header.")
                 result["valid"] = not result["errors"]
@@ -1074,8 +1070,6 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                                     identity_value = _str_val(values, n_vals, idx_ident)
                                     birth_value = _str_val(values, n_vals, idx_birth)
                                     match_key, borrower_ref = borrower_identity_hash(identity_value, birth_value)
-                                    if identity_value and not match_key:
-                                        continue
                                     amount = parse_amount(values[idx_amt] if idx_amt is not None and idx_amt < n_vals else None, locale)
                                     dpd = parse_dpd(values[idx_dpd] if idx_dpd is not None and idx_dpd < n_vals else None, locale)
                                     kol = parse_kol(values[idx_kol] if idx_kol is not None and idx_kol < n_vals else None, locale)
