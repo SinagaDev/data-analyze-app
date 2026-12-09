@@ -6,7 +6,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{mpsc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -23,6 +23,7 @@ struct ServiceState {
     token: Option<String>,
     child: Option<CommandChild>,
     instance_lock: Option<File>,
+    data_dir: Option<PathBuf>,
     allow_exit: bool,
 }
 
@@ -62,14 +63,90 @@ fn prepare_update(state: State<'_, Mutex<ServiceState>>) -> Result<(), String> {
     let mut state = state
         .lock()
         .map_err(|_| "Status layanan tidak tersedia".to_string())?;
+    state.allow_exit = true;
+    shutdown_and_purge_data(&mut state)?;
+    Ok(())
+}
+
+fn clear_previous_session_data(data_dir: &Path) -> std::io::Result<()> {
+    for name in ["session", "staging"] {
+        let path = data_dir.join(name);
+        match fs::remove_dir_all(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn shutdown_and_purge_data(state: &mut ServiceState) -> Result<(), String> {
     if let Some(child) = state.child.take() {
         child.kill().map_err(|error| {
-            format!("Layanan lokal tidak dapat dihentikan sebelum update: {error}")
+            format!("Layanan lokal tidak dapat dihentikan sebelum aplikasi ditutup: {error}")
         })?;
     }
+    state.base_url = None;
+    state.token = None;
     state.instance_lock.take();
-    state.allow_exit = true;
+    if let Some(data_dir) = state.data_dir.take() {
+        match fs::remove_dir_all(data_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Data sesi lokal tidak dapat dihapus: {error}")),
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_data_dir(name: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock is after UNIX epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!("{name}-{}-{nonce}", std::process::id()))
+    }
+
+    #[test]
+    fn startup_cleanup_removes_previous_session_and_staging() {
+        let data_dir = test_data_dir("nominatif-startup-cleanup");
+        fs::create_dir_all(data_dir.join("session")).unwrap();
+        fs::create_dir_all(data_dir.join("staging")).unwrap();
+        fs::write(data_dir.join("session/session.duckdb"), b"old session").unwrap();
+        fs::write(data_dir.join("staging/import.csv"), b"old import").unwrap();
+        fs::write(data_dir.join("instance.lock"), b"").unwrap();
+
+        clear_previous_session_data(&data_dir).unwrap();
+
+        assert!(!data_dir.join("session").exists());
+        assert!(!data_dir.join("staging").exists());
+        assert!(data_dir.join("instance.lock").exists());
+        fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[test]
+    fn shutdown_removes_all_local_app_data_and_releases_lock() {
+        let data_dir = test_data_dir("nominatif-shutdown-cleanup");
+        fs::create_dir_all(data_dir.join("session")).unwrap();
+        fs::write(data_dir.join("session/session.duckdb"), b"session").unwrap();
+        let instance_lock = acquire_instance_lock(&data_dir.join("instance.lock")).unwrap();
+        let mut state = ServiceState {
+            instance_lock: Some(instance_lock),
+            data_dir: Some(data_dir.clone()),
+            ..ServiceState::default()
+        };
+
+        shutdown_and_purge_data(&mut state).unwrap();
+
+        assert!(!data_dir.exists());
+        assert!(state.instance_lock.is_none());
+        assert!(state.data_dir.is_none());
+    }
 }
 
 fn acquire_instance_lock(path: &PathBuf) -> Result<File, String> {
@@ -141,6 +218,7 @@ pub fn run() {
             }
             let lock_path = data_dir.join("instance.lock");
             let instance_lock = acquire_instance_lock(&lock_path).map_err(std::io::Error::other)?;
+            clear_previous_session_data(&data_dir)?;
             let token = session_token()?;
             let (events, child) = app
                 .shell()
@@ -215,6 +293,7 @@ pub fn run() {
             state.token = Some(token);
             state.child = Some(child);
             state.instance_lock = Some(instance_lock);
+            state.data_dir = Some(data_dir);
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -233,10 +312,11 @@ pub fn run() {
             tauri::RunEvent::Exit => {
                 if let Some(state) = app.try_state::<Mutex<ServiceState>>() {
                     if let Ok(mut state) = state.lock() {
-                        if let Some(child) = state.child.take() {
-                            let _ = child.kill();
+                        if let Err(error) = shutdown_and_purge_data(&mut state) {
+                            eprintln!(
+                                "Gagal membersihkan data sesi saat aplikasi ditutup: {error}"
+                            );
                         }
-                        state.instance_lock.take();
                     }
                 }
             }

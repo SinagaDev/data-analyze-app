@@ -222,7 +222,7 @@
     try {
       if (!hasSessionData && !busy || await ask(busy
         ? 'Proses masih berlangsung. Menutup aplikasi dapat membatalkan proses. Tetap tutup?'
-        : 'Data dan hasil sesi akan dibersihkan saat aplikasi dibuka kembali. Pastikan hasil sudah diekspor. Tutup aplikasi?',
+        : 'Data sesi dan file impor akan dihapus saat aplikasi ditutup. Ekspor hasil yang ingin disimpan terlebih dahulu. Tutup aplikasi?',
         { title: 'Tutup Nominatif Analyst', kind: 'warning' })) await invoke('confirm_exit')
     } catch (error) { serviceError = error instanceof Error ? error.message : 'Aplikasi tidak dapat ditutup dengan aman.' }
     finally { exitPromptOpen = false }
@@ -263,15 +263,14 @@
       await pendingUpdate.download(event => {
         if (event.event === 'Finished') updateProgress = 'Pembaruan siap dipasang'
       })
-      await invoke('prepare_update')
       serviceStopped = true
+      await invoke('prepare_update')
       await pendingUpdate.install()
       updateProgress = 'Memulai ulang aplikasi'
       await relaunch()
     } catch (error) {
       if (serviceStopped) {
-        await relaunch()
-        return
+        try { await relaunch(); return } catch { /* tampilkan error jika aplikasi gagal dimulai ulang */ }
       }
       updateError = error instanceof Error ? error.message : 'Pembaruan tidak dapat dipasang.'
       updateStatus = 'error'
