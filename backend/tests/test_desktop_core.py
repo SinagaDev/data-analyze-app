@@ -540,7 +540,10 @@ class DesktopCoreTests(unittest.TestCase):
             main.lender_kol_loans(date(2026, 10, 1), 'B', lender['lender_ref'])
 
     def test_lender_grouping_merges_name_variants_and_maps_ljk_codes(self):
+        from nominatif_desktop.ljk_mapping import map_ljk_name
         from uuid import uuid4
+        self.assertEqual(map_ljk_name('000542.0'), 'PT BANK JAGO Tbk')
+        self.assertEqual(map_ljk_name('542,0'), 'PT BANK JAGO Tbk')
         rows = [
             (str(uuid4()), 1, 'A', 'l-1', 'id-1', 'Fermion Fund III', 'b-1', '••••0001', 'Borrower 1',
              'loan-1', None, None, 0, 300, 1, 'part.csv', date(2026, 10, 1)),

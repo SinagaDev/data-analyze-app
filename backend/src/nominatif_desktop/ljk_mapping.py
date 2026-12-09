@@ -2124,8 +2124,12 @@ def map_ljk_name(value: str | None) -> str | None:
     norm = normalize_lender_key(text)
     if norm in LJK_LOOKUP:
         return LJK_LOOKUP[norm]
-    if text.isdigit():
-        stripped = text.lstrip("0") or "0"
+    numeric_code = re.fullmatch(r"([0-9]+)(?:[.,]0+)?", text)
+    if numeric_code:
+        code = numeric_code.group(1)
+        stripped = code.lstrip("0") or "0"
+        if code in LJK_LOOKUP:
+            return LJK_LOOKUP[code]
         if stripped in LJK_LOOKUP:
             return LJK_LOOKUP[stripped]
     return None
