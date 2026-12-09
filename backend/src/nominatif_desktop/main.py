@@ -1453,21 +1453,22 @@ def _lender_kol_distribution(reporting_period: date, names: list[str]):
 
 def _populate_lender_lookup(db, reporting_period: date, names: list[str]) -> None:
     scope_params = [reporting_period, bool(names), names]
-    cursor = db.execute("""SELECT DISTINCT
+    distinct_lenders = db.execute("""SELECT DISTINCT
         nullif(trim(lender_name), ''),
         nullif(trim(lender_id), ''),
         CASE WHEN nullif(trim(lender_name), '') IS NULL AND nullif(trim(lender_id), '') IS NULL
              THEN nullif(trim(lender_identity_no), '') END
         FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))""",
-        scope_params)
+        scope_params).fetchall()
     db.execute("""CREATE OR REPLACE TEMP TABLE _lender_lookup (
         raw_name VARCHAR, raw_id VARCHAR, raw_ident VARCHAR,
         lender_key VARCHAR, key_type VARCHAR, resolved_name VARCHAR
     )""")
-    while distinct_lenders := cursor.fetchmany(5000):
+    for start in range(0, len(distinct_lenders), 5000):
+        batch = distinct_lenders[start:start + 5000]
         db.executemany(
             "INSERT INTO _lender_lookup VALUES (?, ?, ?, ?, ?, ?)",
-            [(tname, tid, tident, *resolve_lender(tname, tid, tident)) for tname, tid, tident in distinct_lenders],
+            [(tname, tid, tident, *resolve_lender(tname, tid, tident)) for tname, tid, tident in batch],
         )
 
 
