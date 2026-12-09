@@ -258,13 +258,21 @@
     updateStatus = 'installing'
     updateError = ''
     updateProgress = `Mengunduh dan memasang versi ${updateVersion}`
+    let serviceStopped = false
     try {
-      await pendingUpdate.downloadAndInstall(event => {
+      await pendingUpdate.download(event => {
         if (event.event === 'Finished') updateProgress = 'Pembaruan siap dipasang'
       })
+      await invoke('prepare_update')
+      serviceStopped = true
+      await pendingUpdate.install()
       updateProgress = 'Memulai ulang aplikasi'
       await relaunch()
     } catch (error) {
+      if (serviceStopped) {
+        await relaunch()
+        return
+      }
       updateError = error instanceof Error ? error.message : 'Pembaruan tidak dapat dipasang.'
       updateStatus = 'error'
     }

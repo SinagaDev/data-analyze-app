@@ -557,14 +557,22 @@ class DesktopCoreTests(unittest.TestCase):
              'loan-5', None, None, 0, 50, 1, 'part.csv', date(2026, 10, 1)),
             (str(uuid4()), 6, 'A', 'l-6', None, '000050', 'b-4', '••••0004', 'Borrower 4',
              'loan-6', None, None, 0, 200, 1, 'part.csv', date(2026, 10, 1)),
+            (str(uuid4()), 7, 'A', 'l-7', 'id-7', 'Aplikasi Pintar Sejahtera', 'b-5', '••••0005', 'Borrower 5',
+             'loan-7', None, None, 0, 100, 1, 'part.csv', date(2026, 10, 1)),
+            (str(uuid4()), 8, 'A', 'l-8', 'id-8', '  aplikasi  pintar sejahtera ', 'b-6', '••••0006', 'Borrower 6',
+             'loan-8', None, None, 0, 50, 1, 'part.csv', date(2026, 10, 1)),
         ]
         self.insert_loans(rows)
         distribution = main.lender_kol_distribution(date(2026, 10, 1))
         by_name = {item['lender_name']: item for item in distribution['items']}
-        self.assertEqual(set(by_name), {'Fermion Fund III', 'PT BANK JAGO Tbk', 'PT Standard Chartered Bank'})
+        self.assertEqual(set(by_name), {
+            'Fermion Fund III', 'Aplikasi Pintar Sejahtera', 'PT BANK JAGO Tbk', 'PT Standard Chartered Bank',
+        })
         self.assertEqual(by_name['Fermion Fund III']['outstanding_amount'], 400)
         self.assertEqual(by_name['Fermion Fund III']['loan_count'], 2)
         self.assertEqual(by_name['Fermion Fund III']['borrower_count'], 1)
+        self.assertEqual(by_name['Aplikasi Pintar Sejahtera']['outstanding_amount'], 150)
+        self.assertEqual(by_name['Aplikasi Pintar Sejahtera']['loan_count'], 2)
         self.assertEqual(by_name['PT BANK JAGO Tbk']['outstanding_amount'], 400)
         self.assertEqual(by_name['PT BANK JAGO Tbk']['loan_count'], 3)
         self.assertEqual(by_name['PT BANK JAGO Tbk']['borrower_count'], 2)

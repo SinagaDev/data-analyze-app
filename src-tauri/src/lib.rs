@@ -44,11 +44,31 @@ fn local_service(state: State<'_, Mutex<ServiceState>>) -> Result<ServiceBootstr
 }
 
 #[tauri::command]
-fn confirm_exit(app: tauri::AppHandle, state: State<'_, Mutex<ServiceState>>) -> Result<(), String> {
-    let mut state = state.lock().map_err(|_| "Status layanan tidak tersedia".to_string())?;
+fn confirm_exit(
+    app: tauri::AppHandle,
+    state: State<'_, Mutex<ServiceState>>,
+) -> Result<(), String> {
+    let mut state = state
+        .lock()
+        .map_err(|_| "Status layanan tidak tersedia".to_string())?;
     state.allow_exit = true;
     drop(state);
     app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn prepare_update(state: State<'_, Mutex<ServiceState>>) -> Result<(), String> {
+    let mut state = state
+        .lock()
+        .map_err(|_| "Status layanan tidak tersedia".to_string())?;
+    if let Some(child) = state.child.take() {
+        child.kill().map_err(|error| {
+            format!("Layanan lokal tidak dapat dihentikan sebelum update: {error}")
+        })?;
+    }
+    state.instance_lock.take();
+    state.allow_exit = true;
     Ok(())
 }
 
@@ -77,13 +97,22 @@ pub fn run() {
                 let _ = app.emit("app-exit-requested", ());
             }
         })
-        .invoke_handler(tauri::generate_handler![local_service, confirm_exit])
+        .invoke_handler(tauri::generate_handler![
+            local_service,
+            confirm_exit,
+            prepare_update
+        ])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             {
                 use tauri::menu::{Menu, MenuItem};
                 let menu = Menu::default(app.handle())?;
-                if let Some(app_menu) = menu.items()?.first().and_then(|item| item.as_submenu()).cloned() {
+                if let Some(app_menu) = menu
+                    .items()?
+                    .first()
+                    .and_then(|item| item.as_submenu())
+                    .cloned()
+                {
                     for item in app_menu.items()? {
                         if let Some(quit) = item.as_predefined_menuitem() {
                             if quit.text().is_ok_and(|text| text.starts_with("Quit")) {
@@ -91,7 +120,13 @@ pub fn run() {
                             }
                         }
                     }
-                    let quit = MenuItem::with_id(app, "safe-quit", "Quit Nominatif Analyst", true, Some("Cmd+Q"))?;
+                    let quit = MenuItem::with_id(
+                        app,
+                        "safe-quit",
+                        "Quit Nominatif Analyst",
+                        true,
+                        Some("Cmd+Q"),
+                    )?;
                     app_menu.append(&quit)?;
                     app.set_menu(menu)?;
                 }
@@ -186,7 +221,8 @@ pub fn run() {
         .expect("gagal membuat aplikasi desktop")
         .run(|app, event| match event {
             tauri::RunEvent::ExitRequested { api, .. } => {
-                let allowed = app.try_state::<Mutex<ServiceState>>()
+                let allowed = app
+                    .try_state::<Mutex<ServiceState>>()
                     .and_then(|state| state.lock().ok().map(|state| state.allow_exit))
                     .unwrap_or(false);
                 if !allowed {
