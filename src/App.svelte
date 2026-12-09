@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte'
+  import { getVersion } from '@tauri-apps/api/app'
   import { getCurrentWindow } from '@tauri-apps/api/window'
   import { listen } from '@tauri-apps/api/event'
   import { invoke } from '@tauri-apps/api/core'
@@ -15,6 +16,7 @@
   let updateVersion = ''
   let updateProgress = ''
   let updateError = ''
+  let appVersion = 'Memuat…'
   let candidates: Candidate[] = []
   let reviewOpen = false
   let reviewRows: { path: string; file_name: string; sheet_name?: string | null; header_row?: number; mapping?: { field: string; column: string; index: number }[]; unmapped_columns?: string[]; valid: boolean; source_rows: number; accepted_rows: number; skipped_rows: number; warning_count: number; warnings: { row: number; field: string; reason: string }[]; errors: string[] }[] = []
@@ -272,6 +274,7 @@
     let unlisten: (() => void) | undefined
     let unlistenExit: (() => void) | undefined
     const window = getCurrentWindow()
+    void getVersion().then(version => { appVersion = version }).catch(() => { appVersion = 'Tidak tersedia' })
     window.onCloseRequested(async event => {
       event.preventDefault()
       void requestClose()
@@ -797,7 +800,7 @@
         <div class="table-wrap"><table><thead><tr><th>File</th><th>Platform</th><th>Periode</th><th>Baris</th><th>Status</th><th>Diimpor</th><th></th></tr></thead><tbody>{#each submissions as item (item.submission_id)}<tr><td>{item.file_name}</td><td>{item.platform_name}</td><td>{item.reporting_period.slice(0,7)}</td><td>{item.accepted_rows.toLocaleString('id-ID')}</td><td>{item.status === 'committed' ? 'Aktif' : 'Digantikan'}</td><td>{new Date(item.created_at).toLocaleString('id-ID')}</td><td><button class="secondary" disabled={busy || item.status !== 'committed'} onclick={() => deleteSubmission(item)}>Hapus</button></td></tr>{/each}</tbody></table></div>
       </section>
     {:else}
-      <section class="analysis-section"><div class="section-heading"><div><h2>Privasi dan koneksi</h2><p>Analisis lokal berjalan di perangkat. Tautan SharePoint diakses hanya ketika diminta.</p></div></div><div class="table-wrap"><table><tbody><tr><td>Identitas borrower</td><td>NIK lengkap tampil pada daftar borrower lokal dan sheet Dashboard hasil ekspor; sheet bukti dan rincian pinjaman memakai referensi tersamarkan. Database sesi dilindungi izin file privat dan dihapus saat aplikasi dibuka kembali.</td></tr><tr><td>Pencocokan lintas platform</td><td>Aktif untuk identitas yang valid, menggunakan kunci HMAC sesi.</td></tr><tr><td>Layanan lokal</td><td>{serviceReady ? 'Siap · 127.0.0.1' : 'Belum siap'}</td></tr><tr><td>Sesi</td><td>Database dan staging dibersihkan pada pembukaan aplikasi berikutnya. Ekspor hasil sebelum menutup.</td></tr></tbody></table></div></section>
+      <section class="analysis-section"><div class="section-heading"><div><h2>Privasi dan koneksi</h2><p>Analisis lokal berjalan di perangkat. Tautan SharePoint diakses hanya ketika diminta.</p></div></div><div class="table-wrap"><table><tbody><tr><td>Versi aplikasi</td><td>{appVersion}</td></tr><tr><td>Identitas borrower</td><td>NIK lengkap tampil pada daftar borrower lokal dan sheet Dashboard hasil ekspor; sheet bukti dan rincian pinjaman memakai referensi tersamarkan. Database sesi dilindungi izin file privat dan dihapus saat aplikasi dibuka kembali.</td></tr><tr><td>Pencocokan lintas platform</td><td>Aktif untuk identitas yang valid, menggunakan kunci HMAC sesi.</td></tr><tr><td>Layanan lokal</td><td>{serviceReady ? 'Siap · 127.0.0.1' : 'Belum siap'}</td></tr><tr><td>Sesi</td><td>Database dan staging dibersihkan pada pembukaan aplikasi berikutnya. Ekspor hasil sebelum menutup.</td></tr></tbody></table></div></section>
       <section class="analysis-section"><div class="section-heading"><div><h2>Penyimpanan lokal</h2><p>Direktori data sesi dan ruang yang tersedia pada perangkat.</p></div></div><div class="table-wrap"><table><tbody><tr><td>Direktori</td><td>{storage?.location ?? 'Tidak tersedia'}</td></tr><tr><td>Data sesi</td><td>{storage ? `${(storage.used_bytes / 1024 / 1024).toFixed(1)} MB` : 'Tidak tersedia'}</td></tr><tr><td>Ruang kosong</td><td>{storage ? `${(storage.free_bytes / 1024 / 1024 / 1024).toFixed(2)} GB` : 'Tidak tersedia'}</td></tr></tbody></table></div></section>
     {/if}
 
