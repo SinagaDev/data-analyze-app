@@ -168,25 +168,23 @@ def initialize_session() -> None:
             shutil.rmtree(child, ignore_errors=True)
         else:
             child.unlink(missing_ok=True)
-    if DB_PATH.exists():
-        DB_PATH.unlink()
     with database_connection() as db:
         db.execute("""
-            CREATE TABLE session_meta (key VARCHAR PRIMARY KEY, value VARCHAR NOT NULL);
-            CREATE TABLE source_files (
+            CREATE TABLE IF NOT EXISTS session_meta (key VARCHAR PRIMARY KEY, value VARCHAR NOT NULL);
+            CREATE TABLE IF NOT EXISTS source_files (
                 file_id UUID PRIMARY KEY, source_path VARCHAR NOT NULL, relative_path VARCHAR NOT NULL,
                 file_name VARCHAR NOT NULL, size_bytes UBIGINT NOT NULL, sha256 VARCHAR NOT NULL,
                 status VARCHAR NOT NULL, reporting_period DATE, platform_name VARCHAR,
                 discovered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
-            CREATE TABLE submissions (
+            CREATE TABLE IF NOT EXISTS submissions (
                 submission_id UUID PRIMARY KEY, file_id UUID NOT NULL, reporting_period DATE NOT NULL,
                 platform_name VARCHAR NOT NULL, sha256 VARCHAR NOT NULL, source_rows UBIGINT NOT NULL,
                 accepted_rows UBIGINT NOT NULL, status VARCHAR NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, replaces_submission_id UUID, mutation_seq UBIGINT NOT NULL DEFAULT 0,
                 import_options JSON NOT NULL DEFAULT '{}'
             );
-            CREATE TABLE loans (
+            CREATE TABLE IF NOT EXISTS loans (
                 submission_id UUID NOT NULL, source_row_no UBIGINT NOT NULL, platform_name VARCHAR NOT NULL,
                 lender_id VARCHAR, lender_identity_no VARCHAR, lender_name VARCHAR, borrower_match_key VARCHAR, borrower_ref VARCHAR, borrower_identity_no VARCHAR, borrower_name VARCHAR,
                 loan_id VARCHAR, contract_no VARCHAR, credit_grade VARCHAR, days_past_due BIGINT,
@@ -194,23 +192,23 @@ def initialize_session() -> None:
                 source_file VARCHAR NOT NULL, reporting_period DATE NOT NULL,
                 PRIMARY KEY (submission_id, source_row_no)
             );
-            CREATE VIEW current_loans AS SELECT l.* FROM loans l JOIN submissions s
+            CREATE OR REPLACE VIEW current_loans AS SELECT l.* FROM loans l JOIN submissions s
                 ON s.submission_id=l.submission_id WHERE s.status='committed';
-            CREATE TABLE analysis_runs (
+            CREATE TABLE IF NOT EXISTS analysis_runs (
                 run_id UUID PRIMARY KEY, reporting_period DATE NOT NULL, status VARCHAR NOT NULL,
                 input_fingerprint VARCHAR NOT NULL, platforms_json VARCHAR NOT NULL DEFAULT '[]', summary_json JSON, started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 completed_at TIMESTAMP
             );
-            CREATE TABLE analysis_run_inputs (
+            CREATE TABLE IF NOT EXISTS analysis_run_inputs (
                 run_id UUID NOT NULL, submission_id UUID NOT NULL, platform_name VARCHAR NOT NULL,
                 sha256 VARCHAR NOT NULL, file_name VARCHAR NOT NULL, mutation_seq UBIGINT NOT NULL, PRIMARY KEY (run_id, submission_id)
             );
-            CREATE TABLE audit_events (
+            CREATE TABLE IF NOT EXISTS audit_events (
                 event_id UUID PRIMARY KEY, event_type VARCHAR NOT NULL, safe_details VARCHAR NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
-        db.execute("INSERT INTO session_meta VALUES ('schema_version', '1'), ('session_id', ?)", [str(uuid.uuid4())])
+        db.execute("INSERT OR IGNORE INTO session_meta VALUES ('schema_version', '1'), ('session_id', ?)", [str(uuid.uuid4())])
     DB_PATH.chmod(0o600)
     SESSION_INITIALIZED = True
 
