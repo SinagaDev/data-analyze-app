@@ -18,6 +18,7 @@ import uuid
 import warnings
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 from contextlib import asynccontextmanager, closing, ExitStack
@@ -47,6 +48,8 @@ DB_LOCK = threading.RLock()
 JOB_LOCK = threading.RLock()
 JOBS: dict[str, dict[str, Any]] = {}
 JOB_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nominatif-import")
+DASHBOARD_RESULT_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+DASHBOARD_CACHE_LOCK = threading.RLock()
 MAX_FILE_BYTES = 500 * 1024 * 1024
 SUPPORTED = {".csv", ".xlsx"}
 TEMP_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
@@ -152,6 +155,26 @@ def database_connection():
         yield db
     finally:
         db.close()
+
+
+def invalidate_dashboard_result_cache() -> None:
+    with DASHBOARD_CACHE_LOCK:
+        DASHBOARD_RESULT_CACHE.clear()
+
+
+def cached_dashboard_result(key: tuple[Any, ...], loader):
+    with DASHBOARD_CACHE_LOCK:
+        cached = DASHBOARD_RESULT_CACHE.get(key)
+        if cached is not None:
+            DASHBOARD_RESULT_CACHE.move_to_end(key)
+            return cached
+        result = loader()
+        if len(key) > 1 and key[1] == "lenders" and len(result.get("items", [])) > 5000:
+            return result
+        DASHBOARD_RESULT_CACHE[key] = result
+        if len(DASHBOARD_RESULT_CACHE) > 12:
+            DASHBOARD_RESULT_CACHE.popitem(last=False)
+        return result
 
 
 def initialize_session() -> None:
@@ -558,6 +581,7 @@ def delete_submission(submission_id: uuid.UUID):
         except Exception:
             db.execute("ROLLBACK")
             raise
+    invalidate_dashboard_result_cache()
     if remaining:
         run_analysis(period)
     return {"status": "deleted"}
@@ -1129,6 +1153,7 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                     db.execute("ROLLBACK")
                     raise
             results.append({"file_name": source.name, "status": "committed", "rows": count, "submission_id": submission_id})
+            invalidate_dashboard_result_cache()
             batch_hashes.add(digest)
             affected_periods.add(meta.reporting_period.replace(day=1))
         except ImportCancelled:
@@ -1327,6 +1352,13 @@ def dashboard_summary(reporting_period: date, platforms_json: str = ""):
 def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0, search: str = "", criterion: str = "all", criteria_json: str = "", platforms_json: str = ""):
     names = selected_platforms(platforms_json)
     limit = min(max(limit, 1), 200)
+    offset = max(offset, 0)
+    key = (str(DB_PATH), "borrowers", reporting_period, tuple(names), limit, offset, search.strip().casefold()[:100], criterion, criteria_json)
+    return cached_dashboard_result(key, lambda: _borrower_exposures_db(
+        reporting_period, limit, offset, search, criterion, criteria_json, names))
+
+
+def _borrower_exposures_db(reporting_period: date, limit: int, offset: int, search: str, criterion: str, criteria_json: str, names: list[str]):
     criteria = {
         "platforms_gt3": "b.positive_platforms>3",
         "outstanding_gt_100m": "b.total_amount>100000000",
@@ -1407,48 +1439,54 @@ def borrower_exposures(reporting_period: date, limit: int = 50, offset: int = 0,
 
 
 @app.get("/api/v1/dashboard/lender-kol-distribution")
-def lender_kol_distribution(reporting_period: date, platforms_json: str = ""):
+def lender_kol_distribution(reporting_period: date, platforms_json: str = "", compact: bool = False):
     names = selected_platforms(platforms_json)
-    with DB_LOCK, database_connection() as db:
-        return _lender_kol_distribution_db(db, reporting_period, names)
+    key = (str(DB_PATH), "lenders", reporting_period, tuple(names))
+    result = cached_dashboard_result(key, lambda: _lender_kol_distribution(reporting_period, names))
+    return {name: value for name, value in result.items() if name != "items"} if compact else result
 
 
-def _lender_kol_distribution(reporting_period: date, platforms_json: str):
-    names = selected_platforms(platforms_json)
+def _lender_kol_distribution(reporting_period: date, names: list[str]):
     with DB_LOCK, database_connection() as db:
         return _lender_kol_distribution_db(db, reporting_period, names)
 
 
 def _populate_lender_lookup(db, reporting_period: date, names: list[str]) -> None:
     scope_params = [reporting_period, bool(names), names]
-    distinct_lenders = db.execute("""SELECT DISTINCT
+    cursor = db.execute("""SELECT DISTINCT
         nullif(trim(lender_name), ''),
         nullif(trim(lender_id), ''),
-        nullif(trim(lender_identity_no), '')
+        CASE WHEN nullif(trim(lender_name), '') IS NULL AND nullif(trim(lender_id), '') IS NULL
+             THEN nullif(trim(lender_identity_no), '') END
         FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))""",
-        scope_params).fetchall()
+        scope_params)
     db.execute("""CREATE OR REPLACE TEMP TABLE _lender_lookup (
         raw_name VARCHAR, raw_id VARCHAR, raw_ident VARCHAR,
         lender_key VARCHAR, key_type VARCHAR, resolved_name VARCHAR
     )""")
-    if distinct_lenders:
+    while distinct_lenders := cursor.fetchmany(5000):
         db.executemany(
             "INSERT INTO _lender_lookup VALUES (?, ?, ?, ?, ?, ?)",
             [(tname, tid, tident, *resolve_lender(tname, tid, tident)) for tname, tid, tident in distinct_lenders],
         )
 
 
+def _lender_lookup_identity(alias: str) -> str:
+    return f"CASE WHEN nullif(trim({alias}.lender_name), '') IS NULL AND nullif(trim({alias}.lender_id), '') IS NULL THEN nullif(trim({alias}.lender_identity_no), '') END"
+
+
 def _lender_kol_distribution_db(db, reporting_period: date, names: list[str]):
     scope_params = [reporting_period, bool(names), names]
     _populate_lender_lookup(db, reporting_period, names)
-    db.execute("""CREATE OR REPLACE TEMP TABLE _lender_scoped AS
+    identity = _lender_lookup_identity("c")
+    db.execute(f"""CREATE OR REPLACE TEMP TABLE _lender_scoped AS
         SELECT c.platform_name, c.borrower_match_key, c.quality_code, c.outstanding_amount,
             l.lender_key, l.key_type, l.resolved_name AS lender_name
         FROM current_loans c
         JOIN _lender_lookup l
           ON nullif(trim(c.lender_name), '') IS NOT DISTINCT FROM l.raw_name
          AND nullif(trim(c.lender_id), '') IS NOT DISTINCT FROM l.raw_id
-         AND nullif(trim(c.lender_identity_no), '') IS NOT DISTINCT FROM l.raw_ident
+         AND {identity} IS NOT DISTINCT FROM l.raw_ident
         WHERE c.reporting_period=? AND (NOT ? OR c.platform_name IN (SELECT UNNEST(?::VARCHAR[])))""",
         scope_params)
     db.execute("DROP TABLE IF EXISTS _lender_lookup")
@@ -1547,12 +1585,13 @@ def lender_kol_loans(reporting_period: date, platform_name: str, lender_ref: str
             raise HTTPException(404, "Lender tidak ditemukan pada platform dan periode ini.")
         _populate_lender_lookup(db, reporting_period, [platform_name])
         try:
-            candidates = db.execute("""SELECT l.lender_key, sum(c.outstanding_amount) FILTER (WHERE c.outstanding_amount>=0)
+            identity = _lender_lookup_identity("c")
+            candidates = db.execute(f"""SELECT l.lender_key, sum(c.outstanding_amount) FILTER (WHERE c.outstanding_amount>=0)
                 FROM current_loans c
                 JOIN _lender_lookup l
                   ON nullif(trim(c.lender_name), '') IS NOT DISTINCT FROM l.raw_name
                  AND nullif(trim(c.lender_id), '') IS NOT DISTINCT FROM l.raw_id
-                 AND nullif(trim(c.lender_identity_no), '') IS NOT DISTINCT FROM l.raw_ident
+                 AND {identity} IS NOT DISTINCT FROM l.raw_ident
                 WHERE c.reporting_period=? AND c.platform_name=?
                 GROUP BY l.lender_key""",
                 [reporting_period, platform_name]).fetchall()
@@ -1567,11 +1606,12 @@ def lender_kol_loans(reporting_period: date, platform_name: str, lender_ref: str
             if not keys:
                 raise HTTPException(404, "Lender tidak ditemukan pada platform dan periode ini.")
             where = """c.reporting_period=? AND c.platform_name=? AND l.lender_key IN (SELECT UNNEST(?::VARCHAR[]))"""
-            join_sql = """FROM current_loans c
+            identity = _lender_lookup_identity("c")
+            join_sql = f"""FROM current_loans c
                 JOIN _lender_lookup l
                   ON nullif(trim(c.lender_name), '') IS NOT DISTINCT FROM l.raw_name
                  AND nullif(trim(c.lender_id), '') IS NOT DISTINCT FROM l.raw_id
-                 AND nullif(trim(c.lender_identity_no), '') IS NOT DISTINCT FROM l.raw_ident"""
+                 AND {identity} IS NOT DISTINCT FROM l.raw_ident"""
             params = [reporting_period, platform_name, keys]
             total = db.execute(f"SELECT count(*) {join_sql} WHERE {where}", params).fetchone()[0]
             rows = db.execute(f"""SELECT c.borrower_name, c.borrower_ref, c.loan_id, c.contract_no, c.quality_code,

@@ -337,7 +337,7 @@
   async function refreshDashboardDetails(request: number, month: string, scopeSelection: string[], offset: number, search: string, criteria: string[], period: string, scope: string) {
     try {
       const [lenderResult, borrowerResult, history] = await Promise.all([
-        api<{ display_items: Lender[]; coverage: typeof lenderCoverage }>(`/dashboard/lender-kol-distribution?${period}${scope}`),
+        api<{ display_items: Lender[]; coverage: typeof lenderCoverage }>(`/dashboard/lender-kol-distribution?${period}${scope}&compact=true`),
         loadBorrowers(month, scopeSelection, offset, search, criteria),
         api<{ items: { run_id: string; status: string; started_at: string | null; completed_at: string | null }[] }>(`/analysis-runs?${period}${scope}`),
       ])
