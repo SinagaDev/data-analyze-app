@@ -152,7 +152,7 @@ For each reliably matched borrower in the month and selected platforms, produce 
 - **C:** at least one included loan has KOL 3, 4 or 5.
 - **D:** at least two different valid KOL codes are reported for the borrower, either within one platform or across selected platforms. Show within-platform and across-platform indicators separately. This independent inclusion rule was confirmed by the user.
 
-For a same-platform difference, at least two distinct valid KOL codes exist among that platform's loans. For across-platform differences, at least two platforms must have valid KOL, and at least one pair of codes from different platforms differs; display all per-platform sets and loans. Unknown KOL does not itself create a difference. Same KOL repeated is not a difference. Display all matching flags, amount, number of qualifying platforms, KOL sets, platform/lender/loan details, masked identity and source links. Add filters for each flag, within/across differences, platform, search and paginated results to the existing Dashboard, not a new sidebar menu. Distinguish a missing/unmatched identity from zero matches. Borrower names are display attributes, not cross-platform join keys.
+For a same-platform difference, at least two distinct valid KOL codes exist among that platform's loans. For across-platform differences, at least two platforms must have valid KOL, and at least one pair of codes from different platforms differs; display all per-platform sets and loans. Unknown KOL does not itself create a difference. Same KOL repeated is not a difference. Display all matching flags, amount, number of qualifying platforms, KOL sets, platform/lender/loan details, full NIK and source links. Add filters for each flag, within/across differences, platform, search and paginated results to the existing Dashboard, not a new sidebar menu. Distinguish a missing/unmatched identity from zero matches. Borrower names are display attributes, not cross-platform join keys.
 
 ## D9. Existing web parity and feature mapping
 
@@ -161,14 +161,14 @@ A release-blocking parity inventory must be produced before implementation: enum
 | Surface | Desktop requirement | Verification |
 |---|---|---|
 | Dashboard | Existing metrics, selectors, period and platform controls, requested four scenarios, drilldowns, latest-run state and full exports | Same input and scope yield equal values/evidence, subject to documented approved differences |
-| Borrower exposure and KOL differences | Scenario 3/4 filters, pagination, masked identity, loan evidence, export flags | Only KOL differences are in the four-scenario desktop analysis; credit-grade mismatch comparison is excluded by the user's 6 December instruction |
+| Borrower exposure and KOL differences | Scenario 3/4 filters, pagination, full NIK display, loan evidence, export flags | Only KOL differences are in the four-scenario desktop analysis; credit-grade mismatch comparison is excluded by the user's 6 December instruction |
 | Data pinjaman | Search, filters, columns, pagination, details and existing create/edit/delete behavior | Verify authorization, audit, downstream invalidation and results after mutation |
 | SharePoint link import | User pastes an accessible public SharePoint file or folder link; no sign-in, Monitoring page, scheduled sync or background polling | Discover CSV/XLSX in linked folder and subfolders, review and import explicitly; test private links and offline errors |
 | Pengaturan | Existing settings, reference/configuration controls and available operator functions | Preserve values, validation and safe storage |
 | Import/submissions | Existing preview, validation, status, history, delete/reupload and source provenance plus folder batching | Compare counts, errors and history; preserve multi-part reports |
 | Other analytical functions | Exclude credit-grade mismatch and month-to-month loan comparisons from desktop analysis | Do not calculate or expose analyses outside the four supplied scenarios |
 | Export | Preserve existing supported formats and filtered/full semantics; dashboard XLSX includes all rows even if UI paginated/grouped | Reconcile workbook counts, values and scope |
-| Authentication/access | No application login; access follows the current OS user account and local file permissions | Verify no login screen or login dependency; retain masking and local API protection |
+| Authentication/access | No application login; access follows the current OS user account and local file permissions | Verify no login screen or login dependency; retain local API protection and do not log NIK |
 
 The current source and existing web behavior, not historical intent alone, define parity. If web behavior is buggy or contradictory, record the discrepancy with reproducible inputs and request owner decision; do not encode a silent change. Copy no production identities into test fixtures.
 
@@ -186,7 +186,7 @@ Retain the current visual identity, navigation labels and interaction patterns w
 ## D12. Export, privacy, security and network
 
 - Keep existing exports and produce dashboard XLSX with summary, per-platform TWP/NPF, all lender/KOL rows, matching borrowers, detailed loan evidence and scope/definitions/coverage. CSV where applicable. Pagination or “Lender lainnya” display must not truncate exports. Handle Excel's 1,048,576-row per-sheet limit by splitting sheets or offering multiple files/CSV with explicit counts; do not silently truncate. Stream large exports, write to a temporary file then atomically finalize, and report destination/failure.
-- Mask NIK in UI, logs and exports by default; any unmask behavior must preserve current authorized policy and be explicitly approved. Escape spreadsheet formula prefixes for untrusted text. Audit import, replacement, analysis, edit/delete and export without logging PII or secrets.
+- Per the later Update Scenario requirement, display full NIK in application views and include it in borrower/lender filtered CSV exports. This is a deliberate privacy-sensitive exception: keep NIK out of logs and diagnostics, protect local session files, warn users to protect exports, and escape spreadsheet formula prefixes for untrusted text. Audit import, replacement, analysis, edit/delete and export without logging PII or secrets.
 - Data stays local during core offline operations. No analytics, CDN, telemetry, cloud upload or update request without explicit configuration/consent. SharePoint link import is user-initiated and network-dependent; no scheduled online monitoring runs. Store tokens using OS-provided secure storage where possible, never hard-code credentials; redact logs. Clear session data on the next launch; users must retain source files and exports if needed later.
 - App updates must be signed and verified; do not force update or require internet to open existing local data. Migrations require compatible backup/rollback policy; do not downgrade-write a newer schema. Apply least-privilege native APIs and no arbitrary command execution.
 
@@ -245,7 +245,7 @@ Add automated unit tests for formula boundaries and identity/coverage; integrati
 | PostgreSQL-specific SQL or data semantics differ in DuckDB | Query-by-query port, golden datasets and reconciliation; no driver-only substitution |
 | Same borrower/part counted twice | Strong identity and explicit part/version rules, duplicate review and traceable source rows |
 | Incorrect platform/period inferred from file | Verified mapping and explicit review; show unknown/ambiguous state |
-| Local data and credentials exposed | OS permissions, masking, secure secret storage, loopback authorization, threat tests and approved encryption policy |
+| Local data and credentials exposed | OS permissions, full-NIK exposure warnings, no PII in logs, secure secret storage, loopback authorization, threat tests and approved encryption policy |
 | Huge XLSX, folder or export exhausts disk/RAM | Streaming, queues, benchmarks, resource budgets, full error and recovery; no silent truncation |
 | Auto-analysis uses partial batch | Stable input fingerprint, coalesced job trigger, coverage display and stale/re-run handling |
 | SharePoint link access fails or expires | Show actionable per-link errors; let user retry or choose local files; never run background monitoring |
@@ -256,18 +256,29 @@ Add automated unit tests for formula boundaries and identity/coverage; integrati
 
 1. **Scenario 4 inclusion:** confirmed: KOL difference alone includes the borrower.
 2. **Existing web data:** confirmed: start fresh; no web-data migration.
-3. **Desktop access model:** confirmed: no application login. Use OS account permissions, NIK masking and local service protection.
+3. **Desktop access model:** confirmed: no application login. Use OS account permissions, full NIK in user-facing views, no NIK in logs, and local service protection.
 4. **Data protection:** session data is local, protected by OS permissions and cleared at next launch. Secure erasure and database encryption are not promised; use a protected device and protect exported results.
 5. **Business policy:** implement D8 defaults and test against web golden results; record discrepancies before release.
 6. **Platform support:** target macOS Apple Silicon and Intel, and Windows x64; document and test minimum OS versions, signing credentials and benchmark hardware. Windows ARM is not a committed target.
 7. **SharePoint access:** manually import links accessible without sign-in; private links requiring Microsoft authentication are unsupported. No monitoring or scheduled sync.
 8. **Automatic run scope:** use all available current platforms in each affected month; missing platforms remain visible. Users can manually select a subset.
 
+## D18. Update Scenario follow-up
+
+The later “Update Scenario” requirement supersedes conflicting earlier presentation/privacy defaults:
+
+1. Store/display Credit Grade, Installment Type, Platform Fee, Lender Interest, Principal and Tenor as mapped loan fields. For installment codes `10/20/30/40/99`, display `Flat Installment/Bullet Payment/Tadpole/Non Installment/Lainnya`; pass unknown values through unchanged.
+2. Replace the combined first-section comparison with a single-platform selector. Show Grade A–E ME/KOL composition and per-grade TWP 90/NPF tables. KOL percentages use the Grade’s total outstanding as denominator.
+3. ME per contract follows `(platform fee + lender interest) / (principal × tenor days) × 100%`, then the table shows the arithmetic average of contract values. Preserve the requested `% p.a.` label. **The formula lacks an annualization multiplier, so this label/formula unit mismatch is known and requires domain review.** Tenor must be supplied in days for this calculation.
+4. Add borrower-table export for all rows matching active search, filters, period and platform scope, and lender-popup export for all rows in that lender scope, not only the displayed page.
+5. Display full NIK in user-facing views and borrower/lender filtered exports. This is a deliberate privacy-sensitive exception; keep NIK out of logs and diagnostics and warn users to protect exported data.
+6. Replace raw storage-path text in the UI with a neutral label. Keep the Tauri bundle identifier unchanged to avoid changing app-data/update identity.
+
 ---
 
 # Historical web PRD — retained reference
 
-The material below predates the desktop request. It is useful for domain details, but its status, scope, architecture and technical decisions are superseded wherever they conflict with D1–D17 above.
+The material below predates the desktop request. It is useful for domain details, but its status, scope, architecture and technical decisions are superseded wherever they conflict with D1–D18 above.
 
 # PRD — Nominatif Analyst
 

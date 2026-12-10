@@ -24,7 +24,7 @@
 - **Tinjau sebelum impor:** lihat file yang ditemukan, tentukan platform dan periode, periksa hasil validasi, lalu konfirmasi penyimpanan. Setiap file disimpan secara atomik dan sumbernya tidak diubah.
 - **Dashboard bulanan:** ringkasan TWP 90 (DPD lebih dari 90 hari) dan NPF Gross (KOL 3–5 terhadap outstanding dengan KOL valid 1–5), termasuk cakupan nilai kosong.
 - **Pemberi dana dan kualitas:** lihat porsi outstanding lender pada platform serta distribusi KOL. Jika ID lender tidak tersedia, aplikasi menggunakan identitas atau nama ternormalisasi sebagai fallback dan menandai sumber kuncinya.
-- **Eksposur borrower:** cari dan filter borrower berdasarkan jumlah platform, outstanding, KOL 3–5, serta perbedaan KOL dalam atau lintas platform. Identitas ditampilkan dalam bentuk tersamarkan.
+- **Eksposur borrower:** cari dan filter borrower berdasarkan jumlah platform, outstanding, KOL 3–5, serta perbedaan KOL dalam atau lintas platform. NIK ditampilkan lengkap; lindungi ekspor dan akses perangkat.
 - **Analisis lokal:** layanan Python dan database DuckDB berjalan di perangkat. Sesi baru dimulai kosong setiap aplikasi dibuka kembali.
 
 Tautan SharePoint publik Anyone dengan host sharepoint.com dapat digunakan untuk mengambil CSV/XLSX ke staging lokal. Tautan yang memerlukan login dan tautan pendek OneDrive belum didukung. Ekspor XLSX dashboard, daftar pinjaman, dan riwayat submission tersedia pada source terbaru; parser lengkap, ekspor lain, dan fitur lain dari aplikasi web masih dalam pengerjaan. Status dan batasan setiap bagian tersedia di [status implementasi](docs/implementation-status.md).

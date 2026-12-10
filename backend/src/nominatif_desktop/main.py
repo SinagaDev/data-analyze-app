@@ -213,6 +213,8 @@ def initialize_session() -> None:
                 loan_id VARCHAR, contract_no VARCHAR, credit_grade VARCHAR, days_past_due BIGINT,
                 outstanding_amount DECIMAL(24,2), quality_code SMALLINT,
                 source_file VARCHAR NOT NULL, reporting_period DATE NOT NULL,
+                installment_type_code VARCHAR, platform_fee_amount DECIMAL(24,2),
+                lender_interest_amount DECIMAL(24,2), principal_amount DECIMAL(24,2), tenor_value VARCHAR,
                 PRIMARY KEY (submission_id, source_row_no)
             );
             CREATE OR REPLACE VIEW current_loans AS SELECT l.* FROM loans l JOIN submissions s
@@ -455,6 +457,21 @@ class ExportRequest(BaseModel):
     reporting_period: date
     platforms: list[str] = Field(default_factory=list, max_length=1000)
     matrix_platforms: list[str] | None = Field(default=None, max_length=1000)
+
+
+class FilteredExportRequest(BaseModel):
+    path: str = Field(min_length=1)
+    reporting_period: date
+    platforms: list[str] = Field(default_factory=list, max_length=1000)
+    search: str = Field(default="", max_length=100)
+    criteria: list[str] = Field(default_factory=list, max_length=10)
+
+
+class LenderEvidenceExportRequest(BaseModel):
+    path: str = Field(min_length=1)
+    reporting_period: date
+    platform_name: str = Field(min_length=1, max_length=120)
+    lender_ref: str = Field(min_length=1, max_length=128)
 
 
 class ValidationWarning(BaseModel):
@@ -997,6 +1014,31 @@ def parse_kol(value: Any, locale: str = 'auto') -> int | None:
     return int(parsed) if parsed in (1, 2, 3, 4, 5) else None
 
 
+INSTALLMENT_TYPE_LABELS = {
+    "10": "Flat Installment",
+    "20": "Bullet Payment",
+    "30": "Tadpole",
+    "40": "Non Installment",
+    "99": "Lainnya",
+}
+
+
+def installment_type_label(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    label = INSTALLMENT_TYPE_LABELS.get(text)
+    if label:
+        return label
+    try:
+        number = Decimal(text)
+        if number == number.to_integral_value():
+            return INSTALLMENT_TYPE_LABELS.get(str(int(number)), text)
+    except InvalidOperation:
+        pass
+    return text
+
+
 def borrower_identity_hash(identity: str | None, birth_date: str | None) -> tuple[str | None, str | None]:
     value = (identity if isinstance(identity, str) else str(identity or "")).strip()
     if not NIK_RE.fullmatch(value) or value[:6] == "000000":
@@ -1085,6 +1127,11 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                             idx_loan_id = mapping.get("loan_id")
                             idx_contract = mapping.get("contract_no")
                             idx_grade = mapping.get("credit_grade")
+                            idx_installment = mapping.get("installment_type_code")
+                            idx_platform_fee = mapping.get("platform_fee_amount")
+                            idx_lender_interest = mapping.get("lender_interest_amount")
+                            idx_principal = mapping.get("principal_amount")
+                            idx_tenor = mapping.get("tenor_value")
                             idx_dpd = mapping.get("days_past_due")
                             idx_amt = mapping.get("outstanding_amount")
                             idx_kol = mapping.get("quality_code")
@@ -1121,6 +1168,11 @@ def _commit_import(payload: CommitRequest, cancel: threading.Event | None = None
                                         _str_val(values, n_vals, idx_contract),
                                         _str_val(values, n_vals, idx_grade),
                                         dpd, amount, kol, source_name, period_val,
+                                        _str_val(values, n_vals, idx_installment),
+                                        parse_amount(values[idx_platform_fee], locale) if idx_platform_fee is not None and idx_platform_fee < n_vals else None,
+                                        parse_amount(values[idx_lender_interest], locale) if idx_lender_interest is not None and idx_lender_interest < n_vals else None,
+                                        parse_amount(values[idx_principal], locale) if idx_principal is not None and idx_principal < n_vals else None,
+                                        _str_val(values, n_vals, idx_tenor),
                                     ))
                                     count += 1
                         if count:
@@ -1346,6 +1398,70 @@ def dashboard_summary(reporting_period: date, platforms_json: str = ""):
     names = selected_platforms(platforms_json)
     with DB_LOCK, database_connection() as db:
         return _dashboard_summary_db(db, reporting_period, names)
+
+
+@app.get("/api/v1/dashboard/grade-me")
+def grade_me_summary(reporting_period: date, platform_name: str):
+    """Per-platform grade table. ME follows the supplied formula as written."""
+    if reporting_period.day != 1:
+        raise HTTPException(400, "Periode harus dimulai pada tanggal pertama bulan.")
+    grades = {
+        letter: {
+            "grade": letter, "total_outstanding": Decimal(0), "me_total": Decimal(0), "me_count": 0,
+            "kol_amounts": {code: Decimal(0) for code in range(1, 6)},
+            "twp90_amount": Decimal(0), "npf_amount": Decimal(0),
+        }
+        for letter in "ABCDE"
+    }
+    with DB_LOCK, database_connection() as db:
+        rows = db.execute("""SELECT credit_grade, platform_fee_amount, lender_interest_amount,
+            principal_amount, tenor_value, outstanding_amount, quality_code, days_past_due
+            FROM current_loans WHERE reporting_period=? AND platform_name=?""",
+            [reporting_period, platform_name]).fetchall()
+    for credit_grade, platform_fee, lender_interest, principal, tenor, outstanding, kol, dpd in rows:
+        match = re.match(r"^\s*([A-E])", str(credit_grade or "").upper())
+        if not match:
+            continue
+        item = grades[match.group(1)]
+        amount = Decimal(str(outstanding)) if outstanding is not None and outstanding >= 0 else Decimal(0)
+        item["total_outstanding"] += amount
+        if kol in item["kol_amounts"]:
+            item["kol_amounts"][kol] += amount
+            if kol in (3, 4, 5):
+                item["npf_amount"] += amount
+        if dpd is not None and dpd > 90:
+            item["twp90_amount"] += amount
+        try:
+            tenor_days = parse_number(tenor)
+            if (platform_fee is not None and lender_interest is not None and principal is not None
+                    and principal > 0 and tenor_days is not None and tenor_days > 0):
+                item["me_total"] += (
+                    (Decimal(str(platform_fee)) + Decimal(str(lender_interest)))
+                    / (Decimal(str(principal)) * tenor_days) * Decimal(100)
+                )
+                item["me_count"] += 1
+        except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
+            continue
+    result = []
+    for item in grades.values():
+        total = item["total_outstanding"]
+        valid_kol = sum(item["kol_amounts"].values())
+        result.append({
+            "grade": item["grade"],
+            "average_me_percent": float(item["me_total"] / item["me_count"]) if item["me_count"] else None,
+            "me_contract_count": item["me_count"],
+            "total_outstanding": float(total),
+            "kol_shares": {
+                str(code): float(amount * 100 / total) if total else None
+                for code, amount in item["kol_amounts"].items()
+            },
+            "twp90_amount": float(item["twp90_amount"]),
+            "twp90_percent": float(item["twp90_amount"] * 100 / total) if total else None,
+            "npf_amount": float(item["npf_amount"]),
+            "npf_percent": float(item["npf_amount"] * 100 / valid_kol) if valid_kol else None,
+        })
+    return {"reporting_period": reporting_period.isoformat(), "platform_name": platform_name, "items": result,
+            "me_formula": "(Biaya Platform + Bunga Pemberi Dana) / (Pokok Pendanaan × Tenor Hari) × 100%"}
 
 
 @app.get("/api/v1/dashboard/borrower-exposures")
@@ -1616,15 +1732,16 @@ def lender_kol_loans(reporting_period: date, platform_name: str, lender_ref: str
                  AND {identity} IS NOT DISTINCT FROM l.raw_ident"""
             params = [reporting_period, platform_name, keys]
             total = db.execute(f"SELECT count(*) {join_sql} WHERE {where}", params).fetchone()[0]
-            rows = db.execute(f"""SELECT c.borrower_name, c.borrower_ref, c.loan_id, c.contract_no, c.quality_code,
-                c.outstanding_amount, c.source_file, c.source_row_no {join_sql} WHERE {where}
+            rows = db.execute(f"""SELECT c.borrower_name, c.borrower_ref, c.borrower_identity_no, c.loan_id, c.contract_no,
+                c.quality_code, c.outstanding_amount, c.source_file, c.source_row_no, c.installment_type_code {join_sql} WHERE {where}
                 ORDER BY c.borrower_name, c.source_file, c.source_row_no LIMIT ? OFFSET ?""",
                 [*params, limit, offset]).fetchall()
         finally:
             db.execute("DROP TABLE IF EXISTS _lender_lookup")
-    return {"items": [{"borrower_name": row[0], "borrower_ref": row[1], "loan_id": row[2], "contract_no": row[3],
-             "quality_code": row[4], "outstanding_amount": str(row[5]) if row[5] is not None else None,
-             "source_file": row[6], "source_row_no": row[7]} for row in rows],
+    return {"items": [{"borrower_name": row[0], "borrower_ref": row[1], "borrower_identity_no": row[2],
+              "loan_id": row[3], "contract_no": row[4], "quality_code": row[5],
+              "outstanding_amount": str(row[6]) if row[6] is not None else None,
+              "source_file": row[7], "source_row_no": row[8], "installment_type_code": installment_type_label(row[9])} for row in rows],
             "total": total, "offset": offset, "limit": limit}
 
 
@@ -1639,11 +1756,13 @@ def borrower_loans(reporting_period: date, borrower_key: str, platforms_json: st
     with DB_LOCK, database_connection() as db:
         total = db.execute(f"SELECT count(*) FROM current_loans WHERE {where}", params).fetchone()[0]
         rows = db.execute(f"""SELECT platform_name, lender_name, loan_id, contract_no, quality_code,
-            days_past_due, outstanding_amount, source_file, source_row_no FROM current_loans WHERE {where}
+            days_past_due, outstanding_amount, source_file, source_row_no, borrower_identity_no,
+            installment_type_code FROM current_loans WHERE {where}
             ORDER BY platform_name, submission_id, source_row_no LIMIT ? OFFSET ?""", [*params, limit, offset]).fetchall()
     return {"total": total, "items": [{"platform_name": r[0], "lender_name": r[1], "loan_id": r[2],
         "contract_no": r[3], "quality_code": r[4], "days_past_due": r[5],
-        "outstanding_amount": str(r[6]) if r[6] is not None else None, "source_file": r[7], "source_row_no": r[8]} for r in rows]}
+        "outstanding_amount": str(r[6]) if r[6] is not None else None, "source_file": r[7], "source_row_no": r[8],
+        "borrower_identity_no": r[9], "installment_type_code": installment_type_label(r[10])} for r in rows]}
 
 
 def borrower_export_result(db, reporting_period: date, names: list[str]):
@@ -1993,8 +2112,9 @@ def export_loans_csv(payload: ExportRequest):
         with DB_LOCK, database_connection() as db:
             if any(Path(row[0]).expanduser().resolve() == destination for row in db.execute('SELECT source_path FROM source_files').fetchall()):
                 raise HTTPException(400, "File sumber tidak boleh ditimpa oleh ekspor.")
-            cursor = db.execute("""SELECT platform_name, lender_name, borrower_name, borrower_ref, loan_id, contract_no,
-                credit_grade, days_past_due, outstanding_amount, quality_code, source_file, source_row_no, reporting_period
+            cursor = db.execute("""SELECT platform_name, lender_name, borrower_name, borrower_identity_no, loan_id, contract_no,
+                credit_grade, installment_type_code, platform_fee_amount, lender_interest_amount, principal_amount, tenor_value,
+                days_past_due, outstanding_amount, quality_code, source_file, source_row_no, reporting_period
                 FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
                 ORDER BY platform_name, submission_id, source_row_no""", [payload.reporting_period, bool(names), names])
             count = 0
@@ -2003,10 +2123,14 @@ def export_loans_csv(payload: ExportRequest):
                 writer = csv.writer(temp)
                 writerow = writer.writerow
                 safe_cell = _safe_cell
-                writerow(['Platform', 'Lender', 'Borrower', 'Identitas tersamarkan', 'ID pinjaman', 'Kontrak', 'Credit grade', 'DPD', 'Outstanding', 'KOL', 'File sumber', 'Baris sumber', 'Periode'])
+                writerow(['Platform', 'Lender', 'Borrower', 'NIK', 'ID pinjaman', 'Kontrak', 'Credit grade', 'Tipe angsuran',
+                          'Biaya platform', 'Bunga pemberi dana', 'Pokok pendanaan', 'Tenor (hari)', 'DPD', 'Outstanding',
+                          'KOL', 'File sumber', 'Baris sumber', 'Periode'])
                 while batch := cursor.fetchmany(5000):
                     for row in batch:
-                        writerow([safe_cell(value) for value in row])
+                        values = list(row)
+                        values[7] = installment_type_label(values[7])
+                        writerow([safe_cell(value) for value in values])
                         count += 1
             os.replace(temporary, destination)
             temporary = None
@@ -2020,6 +2144,105 @@ def export_loans_csv(payload: ExportRequest):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def _export_filtered_csv(destination: Path, headers: list[str], rows, event: str, details: dict[str, Any]) -> int:
+    if destination.suffix.lower() != ".csv" or not destination.parent.is_dir():
+        raise HTTPException(400, "Pilih lokasi dan nama file CSV yang valid.")
+    if destination.is_relative_to(DATA_DIR.resolve()):
+        raise HTTPException(400, "Simpan ekspor di luar direktori data sesi aplikasi.")
+    temporary = None
+    count = 0
+    try:
+        with DB_LOCK, database_connection() as db:
+            if any(Path(row[0]).expanduser().resolve() == destination
+                   for row in db.execute("SELECT source_path FROM source_files").fetchall()):
+                raise HTTPException(400, "File sumber tidak boleh ditimpa oleh ekspor.")
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8-sig", newline="",
+                                             dir=destination.parent, suffix=".csv", delete=False) as temp:
+                temporary = Path(temp.name)
+                writer = csv.writer(temp)
+                writer.writerow(headers)
+                for row in rows:
+                    writer.writerow([_safe_cell(value) for value in row])
+                    count += 1
+            os.replace(temporary, destination)
+            temporary = None
+            db.execute("INSERT INTO audit_events VALUES (?, ?, ?, current_timestamp)",
+                       [str(uuid.uuid4()), event, json.dumps({**details, "rows": count})])
+        return count
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(500, "Ekspor gagal. Periksa izin dan ruang penyimpanan tujuan.") from exc
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+@app.post("/api/v1/exports/borrowers-csv")
+def export_borrowers_csv(payload: FilteredExportRequest):
+    if payload.reporting_period.day != 1:
+        raise HTTPException(400, "Periode harus dimulai pada tanggal pertama bulan.")
+    names = selected_platforms(json.dumps(payload.platforms))
+    criteria = json.dumps(payload.criteria)
+    flag_names = ("platforms_gt3", "outstanding_gt_100m", "kol_3_5", "quality_different")
+    if any(item not in flag_names for item in payload.criteria):
+        raise HTTPException(400, "Filter borrower tidak valid.")
+
+    def rows():
+        offset = 0
+        while True:
+            page = borrower_exposures(payload.reporting_period, limit=200, offset=offset, search=payload.search,
+                                      criteria_json=criteria, platforms_json=json.dumps(names))
+            for item in page["items"]:
+                flags = item["criteria_flags"]
+                yield [
+                    item["borrower_name"], item.get("borrower_identity_no"), item["total_outstanding"],
+                    item["platform_count"], ", ".join(platform["platform_name"] for platform in item["platforms"]),
+                    ", ".join(f'{platform["platform_name"]}: {", ".join(map(str, platform["quality_codes"]))}'
+                              for platform in item["platforms"]),
+                    ", ".join(key for key in flag_names if flags.get(key)),
+                ]
+            offset += len(page["items"])
+            if offset >= page["total"] or not page["items"]:
+                break
+
+    destination = Path(payload.path).expanduser().resolve()
+    count = _export_filtered_csv(destination,
+        ["Borrower", "NIK", "Total outstanding", "Jumlah platform", "Platform", "KOL per platform", "Kriteria terpenuhi"],
+        rows(), "borrower_export_completed",
+        {"period": payload.reporting_period.isoformat(), "platforms": names,
+         "search": payload.search, "criteria": payload.criteria})
+    return {"status": "complete", "borrower_rows": count}
+
+
+@app.post("/api/v1/exports/lender-borrowers-csv")
+def export_lender_borrowers_csv(payload: LenderEvidenceExportRequest):
+    if payload.reporting_period.day != 1:
+        raise HTTPException(400, "Periode harus dimulai pada tanggal pertama bulan.")
+
+    def rows():
+        offset = 0
+        while True:
+            page = lender_kol_loans(payload.reporting_period, payload.platform_name, payload.lender_ref,
+                                    offset=offset, limit=200)
+            for item in page["items"]:
+                yield [
+                    item["borrower_name"], item.get("borrower_identity_no"), item["loan_id"], item["contract_no"],
+                    item["installment_type_code"], item["quality_code"], item["outstanding_amount"],
+                    item["source_file"], item["source_row_no"],
+                ]
+            offset += len(page["items"])
+            if offset >= page["total"] or not page["items"]:
+                break
+
+    destination = Path(payload.path).expanduser().resolve()
+    count = _export_filtered_csv(destination,
+        ["Borrower", "NIK", "ID pinjaman", "Nomor kontrak", "Tipe angsuran", "KOL",
+         "Outstanding", "File sumber", "Baris sumber"], rows(), "lender_borrower_export_completed",
+        {"period": payload.reporting_period.isoformat(), "platform": payload.platform_name})
+    return {"status": "complete", "loan_rows": count}
 
 
 def run() -> None:

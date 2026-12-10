@@ -594,11 +594,93 @@ class DesktopCoreTests(unittest.TestCase):
             self.assertEqual(len(rows), 2)
             self.assertEqual(rows[1][0], 'A')
             self.assertEqual(rows[1][1], "'=formula")
-            self.assertNotIn('1234560101900001', str(rows))
+            self.assertEqual(rows[0][3], 'NIK')
+            self.assertEqual(rows[1][3], '1234560101900001')
             with self.assertRaises(HTTPException):
                 main.export_loans_csv(main.ExportRequest(path=str(first), reporting_period='2026-10-01'))
         finally:
             target.unlink(missing_ok=True)
+
+    def test_extended_loan_fields_and_grade_me_summary(self):
+        path = self.root / 'extended.csv'
+        with path.open('w', newline='', encoding='utf-8') as handle:
+            writer = csv.writer(handle)
+            writer.writerow([
+                'Nama Pemberi Dana', 'Nomor Identitas Penerima Dana',
+                'Nominal Sisa Pendanaan Berjalan', 'Kode Kualitas Pendanaan',
+                'Hari Keterlambatan', 'Credit Grade', 'Nominal Biaya Platform',
+                'Nominal Bunga Yang Diterima Pemberi Dana', 'Pokok Pendanaan',
+                'Tenor', 'Kode Tipe Angsuran',
+            ])
+            writer.writerow(['Lender', '1234560101900001', '10000', '3', '91', 'A+', '10', '20', '1000', '30', '10'])
+        self.assertEqual(self.commit(path)['committed'], 1)
+
+        result = main.grade_me_summary(date(2026, 10, 1), 'Platform A')
+        grade_a = next(item for item in result['items'] if item['grade'] == 'A')
+        self.assertAlmostEqual(grade_a['average_me_percent'], 0.1)
+        self.assertEqual(grade_a['total_outstanding'], 10000)
+        self.assertEqual(grade_a['kol_shares']['3'], 100)
+        self.assertEqual(grade_a['twp90_amount'], 10000)
+        with main.database_connection() as db:
+            stored = db.execute("""SELECT credit_grade, installment_type_code, platform_fee_amount,
+                lender_interest_amount, principal_amount, tenor_value FROM loans""").fetchone()
+        self.assertEqual(stored, ('A+', '10', 10, 20, 1000, '30'))
+        self.assertEqual(main.installment_type_label('10'), 'Flat Installment')
+        self.assertEqual(main.installment_type_label(10.0), 'Flat Installment')
+        self.assertEqual(main.installment_type_label('unexpected'), 'unexpected')
+
+    def test_lender_evidence_returns_full_nik_and_installment_label(self):
+        path = self.root / 'evidence-fields.csv'
+        with path.open('w', newline='', encoding='utf-8') as handle:
+            writer = csv.writer(handle)
+            writer.writerow([
+                'Nama Pemberi Dana', 'Nomor Identitas Penerima Dana',
+                'Nominal Sisa Pendanaan Berjalan', 'Kode Kualitas Pendanaan',
+                'Kode Tipe Angsuran',
+            ])
+            writer.writerow(['Lender', '1234560101900001', '100', '1', '20'])
+        self.assertEqual(self.commit(path)['committed'], 1)
+        lender = main.lender_kol_distribution(date(2026, 10, 1))['items'][0]
+        result = main.lender_kol_loans(date(2026, 10, 1), 'Platform A', lender['lender_ref'])
+        self.assertEqual(result['items'][0]['borrower_identity_no'], '1234560101900001')
+        self.assertEqual(result['items'][0]['installment_type_code'], 'Bullet Payment')
+
+    def test_filtered_borrower_and_lender_exports_include_all_scoped_rows(self):
+        path = self.root / 'filtered-exports.csv'
+        with path.open('w', newline='', encoding='utf-8') as handle:
+            writer = csv.writer(handle)
+            writer.writerow([
+                'Nama Pemberi Dana', 'Nomor Identitas Penerima Dana',
+                'Nominal Sisa Pendanaan Berjalan', 'Kode Kualitas Pendanaan',
+                'Hari Keterlambatan', 'Kode Tipe Angsuran',
+            ])
+            writer.writerow(['Lender', '1234560101900001', '100000001', '3', '91', '20'])
+            writer.writerow(['Lender', '1234560101900002', '100', '1', '0', '10'])
+        self.assertEqual(self.commit(path)['committed'], 1)
+        lender = main.lender_kol_distribution(date(2026, 10, 1))['items'][0]
+        borrower_path = self.root.parent / 'borrowers.csv'
+        lender_path = self.root.parent / 'lender-borrowers.csv'
+        try:
+            borrower_result = main.export_borrowers_csv(main.FilteredExportRequest(
+                path=str(borrower_path), reporting_period='2026-10-01', platforms=['Platform A'],
+                criteria=['kol_3_5']))
+            self.assertEqual(borrower_result['borrower_rows'], 1)
+            with borrower_path.open(encoding='utf-8-sig', newline='') as handle:
+                borrower_rows = list(csv.reader(handle))
+            self.assertEqual(borrower_rows[1][1], '1234560101900001')
+
+            lender_result = main.export_lender_borrowers_csv(main.LenderEvidenceExportRequest(
+                path=str(lender_path), reporting_period='2026-10-01',
+                platform_name='Platform A', lender_ref=lender['lender_ref']))
+            self.assertEqual(lender_result['loan_rows'], 2)
+            with lender_path.open(encoding='utf-8-sig', newline='') as handle:
+                lender_rows = list(csv.reader(handle))
+            self.assertEqual(len(lender_rows), 3)
+            self.assertEqual(lender_rows[1][4], 'Bullet Payment')
+            self.assertEqual(lender_rows[1][1], '1234560101900001')
+        finally:
+            borrower_path.unlink(missing_ok=True)
+            lender_path.unlink(missing_ok=True)
 
     def test_local_api_rejects_wrong_token_and_origin(self):
         from fastapi.testclient import TestClient
