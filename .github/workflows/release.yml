@@ -7,8 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing release tag to build and update
-        required: true
+        description: Release tag to build (leave blank to use the selected ref)
+        required: false
         type: string
 
 permissions:
@@ -17,7 +17,6 @@ permissions:
 jobs:
   build:
     name: Build ${{ matrix.name }}
-    if: ${{ !inputs.release_tag || matrix.target == 'x86_64-apple-darwin' || matrix.target == 'x86_64-unknown-linux-gnu' }}
     strategy:
       fail-fast: false
       matrix:
@@ -127,23 +126,13 @@ jobs:
 
       - name: Download current updater manifest
         if: inputs.release_tag != ''
-        run: gh release download "$RELEASE_TAG" --dir release-assets --pattern latest.json
+        run: gh release download "$RELEASE_TAG" --dir release-assets --pattern latest.json || true
 
       - name: Create updater manifest
         run: python scripts/create-updater-manifest.py release-assets "$RELEASE_TAG" "${{ github.repository }}"
 
-      - name: Upload new platform installers
-        if: inputs.release_tag != ''
-        run: gh release upload "$RELEASE_TAG" release-assets/macos-x64/* release-assets/linux-x64/* --clobber
-
-      - name: Update updater manifest
-        if: inputs.release_tag != ''
-        run: gh release upload "$RELEASE_TAG" release-assets/latest.json --clobber
-
       - name: Create prerelease
-        if: inputs.release_tag == ''
         run: gh release view "$RELEASE_TAG" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" --prerelease --generate-notes
 
-      - name: Publish new release
-        if: inputs.release_tag == ''
-        run: find release-assets -type f -print0 | xargs -0 gh release upload "$RELEASE_TAG"
+      - name: Publish installers and updater manifest
+        run: find release-assets -type f -print0 | xargs -0 gh release upload "$RELEASE_TAG" --clobber
