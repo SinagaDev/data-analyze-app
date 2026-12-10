@@ -12,9 +12,10 @@ version = tag.removeprefix("v")
 platforms = {}
 
 for artifact_dir, target, pattern, required in (
-    ("macos-arm64", "darwin-aarch64", "*.app.tar.gz", True),
-    ("macos-x64", "darwin-x86_64", "*.app.tar.gz", False),
-    ("windows-x64", "windows-x86_64", "*-setup.exe", True),
+    ("macos-arm64", "darwin-aarch64", "*.app.tar.gz", False),
+    ("macos-x64", "darwin-x86_64", "*.app.tar.gz", True),
+    ("linux-x64", "linux-x86_64", "*.AppImage", True),
+    ("windows-x64", "windows-x86_64", "*-setup.exe", False),
 ):
     bundles = list((root / artifact_dir).rglob(pattern))
     if not bundles and not required:
@@ -40,5 +41,9 @@ for artifact_dir, target, pattern, required in (
         "signature": signature_path.read_text(encoding="utf-8").strip(),
     }
 
+manifest_path = root / "latest.json"
+if manifest_path.exists():
+    platforms = json.loads(manifest_path.read_text(encoding="utf-8")).get("platforms", {}) | platforms
+
 manifest = {"version": version, "notes": f"Nominatif Analyst {version}", "platforms": platforms}
-(root / "latest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
