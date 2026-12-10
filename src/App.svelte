@@ -120,11 +120,14 @@
   let allDashboard: Summary | null = null
   let dashboardLoading = false
   let lenderDetailsLoading = false
+  let lenderEvidenceLoading = false
+  let lenderEvidenceError = ''
+  let lenderEvidenceRequest = 0
   let borrowerDetailsLoading = false
   let lenderDetailsError = ''
   let borrowerDetailsError = ''
   type Lender = { platform_name: string; lender_ref: string; lender_name: string; lender_key_type: string; grouped_count?: number; outstanding_amount: number; platform_outstanding: number; lender_share_percent: number | null; loan_count: number; borrower_count: number; quality_codes: { code: string | null; outstanding_amount: number; outstanding_share_percent: number | null; loan_count: number; borrower_count: number }[] }
-  type LenderEvidence = { borrower_name: string | null; borrower_ref: string | null; borrower_identity_no: string | null; loan_id: string | null; contract_no: string | null; quality_code: number | null; outstanding_amount: string | null; source_file: string; source_row_no: number; installment_type_code: string | null }
+  type LenderEvidence = { borrower_name: string | null; borrower_ref: string | null; borrower_identity_no: string | null; loan_id: string | null; contract_no: string | null; quality_code: number | null; outstanding_amount: string | null; source_file: string; source_row_no: number; installment_type_code: string | null; credit_grade: string | null; platform_fee_amount: string | null; lender_interest_amount: string | null; principal_amount: string | null; tenor_value: string | null }
   type Borrower = { borrower_key: string; borrower_ref: string; borrower_identity_no: string | null; borrower_name: string; total_outstanding: number | null; platform_count: number; criteria_flags: { platforms_gt3: boolean; outstanding_gt_100m: boolean; kol_3_5: boolean; quality_different: boolean; within_platform_difference: boolean; across_platform_difference: boolean }; within_platform_difference: boolean; across_platform_difference: boolean; platforms: { platform_name: string; outstanding_amount: number | null; quality_codes: number[] }[] }
   let lenders: Lender[] = []
   let lenderCoverage = { missing_lender_rows: 0, unassigned_outstanding: 0, missing_outstanding_rows: 0 }
@@ -153,14 +156,22 @@
     catch (error) { serviceError = error instanceof Error ? error.message : 'Rincian analisis tidak dapat dimuat.' }
   }
   async function showLenderEvidence(lender: Lender, offset = 0) {
+    const request = ++lenderEvidenceRequest
+    lenderEvidenceLoading = true
+    lenderEvidenceError = ''
+    lenderEvidence = { lender, items: [], total: 0, offset }
     try {
       const params = new URLSearchParams({ reporting_period: `${dashboardMonth}-01`, platform_name: lender.platform_name,
         lender_ref: lender.lender_ref, offset: String(offset), limit: '50' })
       const result = await api<{ items: LenderEvidence[]; total: number }>(`/dashboard/lender-kol-loans?${params}`)
-      lenderEvidence = { lender, items: result.items, total: result.total, offset }
-    } catch (error) { serviceError = error instanceof Error ? error.message : 'Bukti pinjaman lender tidak dapat dimuat.' }
+      if (request === lenderEvidenceRequest) lenderEvidence = { lender, items: result.items, total: result.total, offset }
+    } catch (error) {
+      if (request === lenderEvidenceRequest) lenderEvidenceError = error instanceof Error ? error.message : 'Bukti pinjaman lender tidak dapat dimuat.'
+    } finally {
+      if (request === lenderEvidenceRequest) lenderEvidenceLoading = false
+    }
   }
-  type Evidence = { platform_name: string; lender_name: string | null; borrower_identity_no: string | null; loan_id: string | null; contract_no: string | null; quality_code: number | null; days_past_due: number | null; outstanding_amount: string | null; source_file: string; source_row_no: number; installment_type_code: string | null }
+  type Evidence = { platform_name: string; lender_name: string | null; borrower_identity_no: string | null; loan_id: string | null; contract_no: string | null; quality_code: number | null; days_past_due: number | null; outstanding_amount: string | null; source_file: string; source_row_no: number; installment_type_code: string | null; credit_grade: string | null; platform_fee_amount: string | null; lender_interest_amount: string | null; principal_amount: string | null; tenor_value: string | null }
   type EvidencePerson = Pick<Borrower, 'borrower_key' | 'borrower_name' | 'borrower_ref' | 'borrower_identity_no'>
   let evidenceBorrower: EvidencePerson | null = null
   let evidenceItems: Evidence[] = []
@@ -201,16 +212,16 @@
     finally { busy = false }
   }
 
-  async function exportDashboard(format: 'xlsx' | 'csv') {
+  async function exportDashboard(format: 'dashboard' | 'loans') {
     try {
       const path = await selectExportDestination(dashboardMonth, format)
       if (!path) return
       busy = true
       serviceError = ''
-      const result = await api<{ loan_rows?: number; lender_kol_rows?: number }>(format === 'xlsx' ? '/exports/dashboard' : '/exports/loans-csv', {
+      const result = await api<{ loan_rows?: number; lender_kol_rows?: number }>(format === 'dashboard' ? '/exports/dashboard' : '/exports/loans-xlsx', {
         method: 'POST', body: JSON.stringify({ path, reporting_period: `${dashboardMonth}-01`, platforms: selectedPlatforms, matrix_platforms: dashboardMatrixPlatforms }),
       })
-      statusMessage = format === 'xlsx'
+      statusMessage = format === 'dashboard'
         ? `Ekspor selesai: ${result.lender_kol_rows?.toLocaleString('id-ID') ?? 0} baris lender/KOL.`
         : `Ekspor selesai: ${result.loan_rows?.toLocaleString('id-ID') ?? 0} pinjaman.`
     } catch (error) {
@@ -224,7 +235,7 @@
       if (!path) return
       busy = true
       serviceError = ''
-      const result = await api<{ borrower_rows: number }>('/exports/borrowers-csv', {
+      const result = await api<{ borrower_rows: number }>('/exports/borrowers-xlsx', {
         method: 'POST',
         body: JSON.stringify({ path, reporting_period: `${dashboardMonth}-01`, platforms: selectedPlatforms,
           search: borrowerSearch, criteria: borrowerCriteria }),
@@ -241,7 +252,7 @@
       if (!path) return
       busy = true
       serviceError = ''
-      const result = await api<{ loan_rows: number }>('/exports/lender-borrowers-csv', {
+      const result = await api<{ loan_rows: number }>('/exports/lender-borrowers-xlsx', {
         method: 'POST',
         body: JSON.stringify({ path, reporting_period: `${dashboardMonth}-01`,
           platform_name: lenderEvidence.lender.platform_name, lender_ref: lenderEvidence.lender.lender_ref }),
@@ -774,7 +785,7 @@
           <div class="period-picker-wrap"><button class="dashboard-month" aria-label="Bulan laporan dashboard" aria-expanded={periodPickerOpen} aria-haspopup="dialog" onclick={togglePeriodPicker}><span>Bulan laporan</span><b>{selectedMonthLabel()}</b></button>
             {#if periodPickerOpen}<div class="month-picker" role="dialog" aria-label="Pilih periode"><div class="month-picker-head"><div><span class="eyebrow">PILIH PERIODE</span><strong>{periodPickerYear}</strong></div><div class="month-year-actions"><button aria-label="Tahun sebelumnya" onclick={() => periodPickerYear -= 1}><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m12 4-6 6 6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button><button aria-label="Tahun berikutnya" onclick={() => periodPickerYear += 1}><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m8 4 6 6-6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div></div><div class="month-grid">{#each monthNames as month, index}<button class:selected={periodPickerYear === Number(dashboardMonth.slice(0, 4)) && index === selectedMonthNumber()} aria-pressed={periodPickerYear === Number(dashboardMonth.slice(0, 4)) && index === selectedMonthNumber()} onclick={() => selectDashboardMonth(index)}>{month}</button>{/each}</div><div class="month-picker-foot"><span>{selectedMonthLabel()}</span><button onclick={selectCurrentMonth}>Bulan ini</button></div></div>{/if}
           </div>
-          <button class="web-secondary" onclick={() => exportDashboard('xlsx')} disabled={busy || !serviceReady}>↓ <span>Ekspor hasil</span></button>
+          <button class="web-secondary" onclick={() => exportDashboard('dashboard')} disabled={busy || !serviceReady}>↓ <span>Ekspor hasil</span></button>
           <button class="web-outline" onclick={startAnalysis} disabled={busy || !serviceReady} aria-busy={busy}>↻ <span>{busy ? 'Menganalisis…' : 'Perbarui analisis'}</span></button>
         </div>
       </div>
@@ -783,7 +794,7 @@
       <details class="dashboard-local-scope"><summary>Cakupan skenario lokal · {selectedPlatforms.length ? `${selectedPlatforms.length} platform dipilih` : 'Semua platform'}</summary>
         <div class="dashboard-local-scope-body"><p>Pilih platform untuk membatasi tabel lender, borrower, dan ekspor lokal.</p>
           {#if availablePlatforms.length}<div class="scope-platform-list">{#each availablePlatforms as platform}<label><input type="checkbox" checked={selectedPlatforms.includes(platform)} onchange={(event) => { selectedPlatforms = event.currentTarget.checked ? [...selectedPlatforms, platform] : selectedPlatforms.filter(name => name !== platform); borrowerOffset = 0; refreshDashboard() }} />{platform}</label>{/each}<button class="link-button" onclick={() => { selectedPlatforms = []; borrowerOffset = 0; refreshDashboard() }}>Pilih semua</button></div>{:else}<p>Belum ada platform untuk periode ini.</p>{/if}
-          <div class="dashboard-local-actions"><button class="secondary" onclick={() => exportDashboard('csv')} disabled={busy || !serviceReady}>Ekspor pinjaman CSV</button><button class="link-button" onclick={showAnalysisDetail} disabled={!latestRun}>Lihat input</button></div>
+          <div class="dashboard-local-actions"><button class="secondary" onclick={() => exportDashboard('loans')} disabled={busy || !serviceReady}>Ekspor pinjaman XLSX</button><button class="link-button" onclick={showAnalysisDetail} disabled={!latestRun}>Lihat input</button></div>
         </div>
       </details>
       {#if !dashboardLoading && !allDashboard?.platforms.length}<div class="empty-inline">Data belum tersedia. Impor dan simpan file nominatif untuk menampilkan analisis.</div>{/if}
@@ -874,17 +885,19 @@
   <div class="modal-backdrop" role="presentation"><dialog open class="confirm-modal evidence-modal" aria-labelledby="evidence-title">
     <h2 id="evidence-title">Rincian pinjaman borrower</h2><p>{evidenceBorrower.borrower_name || 'Nama tidak tersedia'} · NIK {evidenceBorrower.borrower_identity_no ?? 'Tidak tersedia'} · {evidenceMonth}</p>
     {#if serviceError}<div class="alert">{serviceError}</div>{/if}
-    <div class="table-wrap"><table><thead><tr><th>Platform / lender</th><th>Pinjaman</th><th>Tipe angsuran</th><th>KOL / DPD</th><th>Outstanding</th><th>Sumber</th></tr></thead><tbody>{#each evidenceItems as item}<tr><td>{item.platform_name}<small>{item.lender_name ?? 'Tidak tersedia'}</small></td><td>{item.loan_id ?? item.contract_no ?? '—'}</td><td>{item.installment_type_code ?? '—'}</td><td>{item.quality_code ?? '—'} / {item.days_past_due ?? '—'}</td><td>{item.outstanding_amount == null ? 'N/A' : `Rp ${Number(item.outstanding_amount).toLocaleString('id-ID')}`}</td><td>{item.source_file}<small>Baris {item.source_row_no}</small></td></tr>{/each}</tbody></table></div>
+    <div class="table-wrap"><table><thead><tr><th>Platform / lender</th><th>Pinjaman</th><th>Credit Grade</th><th>Tipe angsuran</th><th>Biaya platform</th><th>Bunga pemberi dana</th><th>Pokok pendanaan</th><th>Tenor</th><th>KOL / DPD</th><th>Outstanding</th><th>Sumber</th></tr></thead><tbody>{#each evidenceItems as item}<tr><td>{item.platform_name}<small>{item.lender_name ?? 'Tidak tersedia'}</small></td><td>{item.loan_id ?? item.contract_no ?? '—'}</td><td>{item.credit_grade ?? '—'}</td><td>{item.installment_type_code ?? '—'}</td><td>{item.platform_fee_amount == null ? '—' : `Rp ${Number(item.platform_fee_amount).toLocaleString('id-ID')}`}</td><td>{item.lender_interest_amount == null ? '—' : `Rp ${Number(item.lender_interest_amount).toLocaleString('id-ID')}`}</td><td>{item.principal_amount == null ? '—' : `Rp ${Number(item.principal_amount).toLocaleString('id-ID')}`}</td><td>{item.tenor_value ?? '—'}</td><td>{item.quality_code ?? '—'} / {item.days_past_due ?? '—'}</td><td>{item.outstanding_amount == null ? 'N/A' : `Rp ${Number(item.outstanding_amount).toLocaleString('id-ID')}`}</td><td>{item.source_file}<small>Baris {item.source_row_no}</small></td></tr>{/each}</tbody></table></div>
     <div class="pagination"><span>{evidenceTotal.toLocaleString('id-ID')} pinjaman</span><div><button class="secondary" disabled={evidenceOffset === 0} onclick={() => evidenceBorrower && showEvidence(evidenceBorrower, Math.max(0, evidenceOffset - 50))}>Sebelumnya</button><button class="secondary" disabled={evidenceOffset + 50 >= evidenceTotal} onclick={() => evidenceBorrower && showEvidence(evidenceBorrower, evidenceOffset + 50)}>Berikutnya</button></div></div><div class="confirm-actions"><button class="secondary" onclick={() => evidenceBorrower = null}>Tutup</button></div>
   </dialog></div>
 {/if}
 
-{#if lenderEvidence}
+  {#if lenderEvidence}
   <div class="modal-backdrop" role="presentation"><dialog open class="confirm-modal evidence-modal" aria-labelledby="lender-evidence-title">
     <h2 id="lender-evidence-title">Borrower lender · {lenderEvidence.lender.lender_name}</h2><p>{lenderEvidence.lender.platform_name} · periode {dashboardMonth}. NIK ditampilkan lengkap; setiap baris menunjukkan KOL, outstanding, dan asal data.</p>
-    <div class="table-wrap"><table><thead><tr><th>Borrower / NIK</th><th>Pinjaman</th><th>Tipe angsuran</th><th>KOL</th><th>Outstanding</th><th>Sumber</th></tr></thead><tbody>{#each lenderEvidence.items as item (`${item.source_file}:${item.source_row_no}`)}<tr><td>{item.borrower_name ?? 'Nama tidak tersedia'}<small>{item.borrower_identity_no ?? 'NIK tidak tersedia'}</small></td><td>{item.loan_id ?? item.contract_no ?? '—'}</td><td>{item.installment_type_code ?? '—'}</td><td>{item.quality_code ?? 'Tidak diketahui'}</td><td>{item.outstanding_amount == null ? 'N/A' : `Rp ${Number(item.outstanding_amount).toLocaleString('id-ID')}`}</td><td>{item.source_file}<small>Baris {item.source_row_no}</small></td></tr>{/each}</tbody></table></div>
-    <div class="pagination"><span>{lenderEvidence.total.toLocaleString('id-ID')} pinjaman</span><div><button class="secondary" disabled={!lenderEvidence.offset} onclick={() => lenderEvidence && showLenderEvidence(lenderEvidence.lender, lenderEvidence.offset - 50)}>Sebelumnya</button><button class="secondary" disabled={lenderEvidence.offset + 50 >= lenderEvidence.total} onclick={() => lenderEvidence && showLenderEvidence(lenderEvidence.lender, lenderEvidence.offset + 50)}>Berikutnya</button></div></div>
-    <div class="confirm-actions"><button class="secondary" onclick={exportLenderBorrowers} disabled={busy}>Ekspor seluruh borrower lender</button><button class="secondary" onclick={() => lenderEvidence = null}>Tutup</button></div>
+    {#if lenderEvidenceLoading}<p class="dashboard-run-meta" role="status">Memuat daftar borrower lender…</p>
+    {:else if lenderEvidenceError}<div class="alert" role="alert">{lenderEvidenceError}</div>
+    {:else}<div class="table-wrap"><table><thead><tr><th>Borrower / NIK</th><th>Pinjaman</th><th>Credit Grade</th><th>Tipe angsuran</th><th>Biaya platform</th><th>Bunga pemberi dana</th><th>Pokok pendanaan</th><th>Tenor</th><th>KOL</th><th>Outstanding</th><th>Sumber</th></tr></thead><tbody>{#each lenderEvidence.items as item (`${item.source_file}:${item.source_row_no}`)}<tr><td>{item.borrower_name ?? 'Nama tidak tersedia'}<small>{item.borrower_identity_no ?? 'NIK tidak tersedia'}</small></td><td>{item.loan_id ?? item.contract_no ?? '—'}</td><td>{item.credit_grade ?? '—'}</td><td>{item.installment_type_code ?? '—'}</td><td>{item.platform_fee_amount == null ? '—' : `Rp ${Number(item.platform_fee_amount).toLocaleString('id-ID')}`}</td><td>{item.lender_interest_amount == null ? '—' : `Rp ${Number(item.lender_interest_amount).toLocaleString('id-ID')}`}</td><td>{item.principal_amount == null ? '—' : `Rp ${Number(item.principal_amount).toLocaleString('id-ID')}`}</td><td>{item.tenor_value ?? '—'}</td><td>{item.quality_code ?? 'Tidak diketahui'}</td><td>{item.outstanding_amount == null ? 'N/A' : `Rp ${Number(item.outstanding_amount).toLocaleString('id-ID')}`}</td><td>{item.source_file}<small>Baris {item.source_row_no}</small></td></tr>{/each}</tbody></table></div>
+    <div class="pagination"><span>{lenderEvidence.total.toLocaleString('id-ID')} pinjaman</span><div><button class="secondary" disabled={!lenderEvidence.offset || lenderEvidenceLoading} onclick={() => lenderEvidence && showLenderEvidence(lenderEvidence.lender, lenderEvidence.offset - 50)}>Sebelumnya</button><button class="secondary" disabled={lenderEvidence.offset + 50 >= lenderEvidence.total || lenderEvidenceLoading} onclick={() => lenderEvidence && showLenderEvidence(lenderEvidence.lender, lenderEvidence.offset + 50)}>Berikutnya</button></div></div>{/if}
+    <div class="confirm-actions"><button class="secondary" onclick={exportLenderBorrowers} disabled={busy || lenderEvidenceLoading}>Ekspor seluruh borrower lender</button><button class="secondary" onclick={() => { lenderEvidenceRequest += 1; lenderEvidence = null; lenderEvidenceLoading = false }}>Tutup</button></div>
   </dialog></div>
 {/if}
 

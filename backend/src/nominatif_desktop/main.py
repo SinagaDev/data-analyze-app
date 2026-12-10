@@ -773,52 +773,29 @@ def imports_review(payload: ReviewRequest):
 @app.post("/api/v1/exports/validation-report")
 def export_validation_report(payload: ValidationReportRequest):
     destination = Path(payload.path).expanduser().resolve()
-    if destination.suffix.lower() != '.csv' or not destination.parent.is_dir() or destination.is_relative_to(DATA_DIR.resolve()):
-        raise HTTPException(400, "Pilih file laporan CSV di luar direktori data sesi aplikasi.")
-    temporary = None
-    try:
-        with DB_LOCK, database_connection() as db:
-            source_paths = {Path(row[0]).expanduser().resolve() for row in db.execute('SELECT source_path FROM source_files').fetchall()}
-            if destination in source_paths:
-                raise HTTPException(400, "File sumber tidak boleh ditimpa oleh laporan validasi.")
-            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8-sig', newline='', dir=destination.parent, suffix='.csv', delete=False) as temp:
-                temporary = Path(temp.name)
-                writer = csv.writer(temp)
-                writer.writerow(['File', 'Platform', 'Periode', 'Status', 'Baris sumber', 'Baris diterima', 'Baris dilewati', 'Jumlah peringatan', 'Baris peringatan', 'Field', 'Peringatan', 'Error'])
+    headers = ['File', 'Platform', 'Periode', 'Status', 'Baris sumber', 'Baris diterima',
+               'Baris dilewati', 'Jumlah peringatan', 'Baris peringatan', 'Field', 'Peringatan', 'Error']
 
-                def safe(value):
-                    text = '' if value is None else str(value)
-                    return "'" + text if text.lstrip().startswith(('=', '+', '-', '@', '\t', '\r', '\n')) else text
+    def rows():
+        for item in payload.items:
+            warnings = item.warnings or [None]
+            if item.errors:
+                warnings = [*warnings, *[(None, error) for error in item.errors]]
+            for warning in warnings:
+                if isinstance(warning, tuple):
+                    row_no, error = warning
+                    field, reason = '', ''
+                elif warning is None:
+                    row_no, field, reason, error = '', '', '', ''
+                else:
+                    row_no, field, reason, error = warning.row, warning.field, warning.reason, ''
+                yield [item.file_name, item.platform_name, item.reporting_period,
+                       'Valid' if item.valid else 'Perlu diperbaiki', item.source_rows,
+                       item.accepted_rows, item.skipped_rows, item.warning_count, row_no, field, reason, error]
 
-                for item in payload.items:
-                    rows = item.warnings or [None]
-                    if item.errors:
-                        rows = [*rows, *[(None, error) for error in item.errors]]
-                    for warning in rows:
-                        if isinstance(warning, tuple):
-                            row_no, error = warning
-                            field, reason = '', ''
-                        elif warning is None:
-                            row_no, field, reason, error = '', '', '', ''
-                        else:
-                            row_no, field, reason, error = warning.row, warning.field, warning.reason, ''
-                        writer.writerow([safe(value) for value in (
-                            item.file_name, item.platform_name, item.reporting_period,
-                            'Valid' if item.valid else 'Perlu diperbaiki', item.source_rows,
-                            item.accepted_rows, item.skipped_rows, item.warning_count, row_no, field, reason, error,
-                        )])
-            os.replace(temporary, destination)
-            temporary = None
-            db.execute("INSERT INTO audit_events VALUES (?, 'validation_report_completed', ?, current_timestamp)",
-                       [str(uuid.uuid4()), json.dumps({'files': len(payload.items)})])
-        return {'status': 'complete', 'files': len(payload.items)}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(500, "Laporan validasi gagal disimpan. Periksa izin dan ruang penyimpanan tujuan.") from exc
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    _export_filtered_xlsx(destination, headers, rows(), "validation_report_completed",
+                          {"files": len(payload.items)}, sheet_name="Validasi")
+    return {'status': 'complete', 'files': len(payload.items)}
 
 
 def map_columns(headers: list, overrides: dict[str, int]) -> dict[str, int]:
@@ -1559,33 +1536,15 @@ def lender_kol_distribution(reporting_period: date, platforms_json: str = "", co
     names = selected_platforms(platforms_json)
     key = (str(DB_PATH), "lenders", reporting_period, tuple(names))
     result = cached_dashboard_result(key, lambda: _lender_kol_distribution(reporting_period, names))
-    return {name: value for name, value in result.items() if name != "items"} if compact else result
+    hidden = {"_evidence_sources"}
+    if compact:
+        hidden.add("items")
+    return {name: value for name, value in result.items() if name not in hidden}
 
 
 def _lender_kol_distribution(reporting_period: date, names: list[str]):
     with DB_LOCK, database_connection() as db:
         return _lender_kol_distribution_db(db, reporting_period, names)
-
-
-def _populate_lender_lookup(db, reporting_period: date, names: list[str]) -> None:
-    scope_params = [reporting_period, bool(names), names]
-    distinct_lenders = db.execute("""SELECT DISTINCT
-        nullif(trim(lender_name), ''),
-        nullif(trim(lender_id), ''),
-        CASE WHEN nullif(trim(lender_name), '') IS NULL AND nullif(trim(lender_id), '') IS NULL
-             THEN nullif(trim(lender_identity_no), '') END
-        FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))""",
-        scope_params).fetchall()
-    db.execute("""CREATE OR REPLACE TEMP TABLE _lender_lookup (
-        raw_name VARCHAR, raw_id VARCHAR, raw_ident VARCHAR,
-        lender_key VARCHAR, key_type VARCHAR, resolved_name VARCHAR
-    )""")
-    for start in range(0, len(distinct_lenders), 5000):
-        batch = distinct_lenders[start:start + 5000]
-        db.executemany(
-            "INSERT INTO _lender_lookup VALUES (?, ?, ?, ?, ?, ?)",
-            [(tname, tid, tident, *resolve_lender(tname, tid, tident)) for tname, tid, tident in batch],
-        )
 
 
 def _lender_lookup_identity(alias: str) -> str:
@@ -1606,6 +1565,7 @@ def _lender_kol_distribution_db(db, reporting_period: date, names: list[str]):
     result: dict[tuple[str, str], dict[str, Any]] = {}
     lender_borrowers: dict[tuple[str, str], set[str]] = {}
     quality_borrowers: dict[tuple[str, str, str | None], set[str]] = {}
+    lender_sources: dict[tuple[str, str], set[tuple[str | None, str | None, str | None]]] = {}
     platform_totals: dict[str, float] = {}
     lender_labels: dict[tuple[str, str], dict[str, float]] = {}
     missing_lender_rows = missing_outstanding_rows = 0
@@ -1613,6 +1573,7 @@ def _lender_kol_distribution_db(db, reporting_period: date, names: list[str]):
     for platform, raw_name, raw_id, raw_ident, kol, amount, loans_count, borrower_keys, missing_amount_count in rows:
         key, key_type, lender_name = resolve_lender(raw_name, raw_id, raw_ident)
         group_key = (platform, key)
+        lender_sources.setdefault(group_key, set()).add((raw_name, raw_id, raw_ident))
         value = float(amount or 0)
         platform_totals[platform] = platform_totals.get(platform, 0.0) + value
         labels = lender_labels.setdefault(group_key, {})
@@ -1651,9 +1612,12 @@ def _lender_kol_distribution_db(db, reporting_period: date, names: list[str]):
                                    "outstanding_share_percent": quality["outstanding_amount"] / item["outstanding_amount"] * 100 if item["outstanding_amount"] else None}
                                   for quality in item.pop("_quality").values()]
     display_items = []
+    evidence_sources: dict[tuple[str, str], list[tuple[str | None, str | None, str | None]]] = {}
     platform_groups: dict[str, list[dict[str, Any]]] = {}
     for item in items:
         platform_groups.setdefault(item["platform_name"], []).append(item)
+        group_key = (item["platform_name"], item["_lender_key"])
+        evidence_sources[(item["platform_name"], item["lender_ref"])] = list(lender_sources[group_key])
     for platform, group in platform_groups.items():
         if len(group) <= 50:
             display_items.extend(group)
@@ -1663,6 +1627,10 @@ def _lender_kol_distribution_db(db, reporting_period: date, names: list[str]):
         display_items.extend(visible)
         if not others:
             continue
+        grouped_sources: set[tuple[str | None, str | None, str | None]] = set()
+        for item in others:
+            grouped_sources.update(lender_sources[(platform, item["_lender_key"])])
+        evidence_sources[(platform, "other")] = list(grouped_sources)
         amount = sum(item["outstanding_amount"] for item in others)
         total = others[0]["platform_outstanding"]
         qualities: dict[str | None, dict[str, Any]] = {}
@@ -1688,6 +1656,7 @@ def _lender_kol_distribution_db(db, reporting_period: date, names: list[str]):
     for item in items:
         item.pop("_lender_key")
     return {"status": "complete", "reporting_period": reporting_period.isoformat(), "items": items, "display_items": display_items,
+            "_evidence_sources": evidence_sources,
             "coverage": {"missing_lender_rows": missing_lender_rows, "unassigned_outstanding": unassigned_outstanding,
                          "missing_outstanding_rows": missing_outstanding_rows}}
 
@@ -1695,45 +1664,49 @@ def _lender_kol_distribution_db(db, reporting_period: date, names: list[str]):
 @app.get("/api/v1/dashboard/lender-kol-loans")
 def lender_kol_loans(reporting_period: date, platform_name: str, lender_ref: str, offset: int = 0, limit: int = 50):
     offset, limit = max(offset, 0), min(max(limit, 1), 200)
+    names = [platform_name]
+    distribution = None
+    with DASHBOARD_CACHE_LOCK:
+        for key, cached in reversed(DASHBOARD_RESULT_CACHE.items()):
+            if len(key) < 4 or key[0] != str(DB_PATH) or key[1] != "lenders" or key[2] != reporting_period:
+                continue
+            if any(item["platform_name"] == platform_name
+                   and hmac.compare_digest(item["lender_ref"], lender_ref)
+                   for item in cached.get("display_items", [])):
+                distribution = cached
+                break
+    if distribution is None:
+        distribution_key = (str(DB_PATH), "lenders", reporting_period, tuple(names))
+        distribution = cached_dashboard_result(
+            distribution_key, lambda: _lender_kol_distribution(reporting_period, names))
+    target = next((item for item in distribution["display_items"]
+                   if item["platform_name"] == platform_name
+                   and hmac.compare_digest(item["lender_ref"], lender_ref)), None)
+    if target is None:
+        raise HTTPException(404, "Lender tidak ditemukan pada platform dan periode ini.")
+    source_groups = distribution.get("_evidence_sources", {})
+    source_rows = source_groups.get((platform_name, lender_ref), [])
+    if not source_rows:
+        raise HTTPException(404, "Bukti lender tidak tersedia pada periode ini.")
     with DB_LOCK, database_connection() as db:
-        distribution = _lender_kol_distribution_db(db, reporting_period, [platform_name])
-        target = next((item for item in distribution["display_items"]
-                       if hmac.compare_digest(item["lender_ref"], lender_ref)), None)
-        if target is None:
-            raise HTTPException(404, "Lender tidak ditemukan pada platform dan periode ini.")
-        _populate_lender_lookup(db, reporting_period, [platform_name])
+        db.execute("""CREATE OR REPLACE TEMP TABLE _lender_lookup (
+            raw_name VARCHAR, raw_id VARCHAR, raw_ident VARCHAR
+        )""")
+        db.executemany("INSERT INTO _lender_lookup VALUES (?, ?, ?)", source_rows)
         try:
-            identity = _lender_lookup_identity("c")
-            candidates = db.execute(f"""SELECT l.lender_key, sum(c.outstanding_amount) FILTER (WHERE c.outstanding_amount>=0)
-                FROM current_loans c
-                JOIN _lender_lookup l
-                  ON nullif(trim(c.lender_name), '') IS NOT DISTINCT FROM l.raw_name
-                 AND nullif(trim(c.lender_id), '') IS NOT DISTINCT FROM l.raw_id
-                 AND {identity} IS NOT DISTINCT FROM l.raw_ident
-                WHERE c.reporting_period=? AND c.platform_name=?
-                GROUP BY l.lender_key""",
-                [reporting_period, platform_name]).fetchall()
-            total = db.execute("SELECT sum(outstanding_amount) FILTER (WHERE outstanding_amount>=0) FROM current_loans WHERE reporting_period=? AND platform_name=?",
-                               [reporting_period, platform_name]).fetchone()[0] or 0
-            referenced = {key for key, _ in candidates if hmac.compare_digest(
-                hmac.new(MATCH_KEY, f"{platform_name}\0{key}".encode("utf-8"), hashlib.sha256).hexdigest()[:16], lender_ref)}
-            if target["lender_key_type"] == "grouped":
-                keys = [key for key, amount in candidates if total and (float(amount or 0) / float(total) * 100) <= 1]
-            else:
-                keys = list(referenced)
-            if not keys:
-                raise HTTPException(404, "Lender tidak ditemukan pada platform dan periode ini.")
-            where = """c.reporting_period=? AND c.platform_name=? AND l.lender_key IN (SELECT UNNEST(?::VARCHAR[]))"""
             identity = _lender_lookup_identity("c")
             join_sql = f"""FROM current_loans c
                 JOIN _lender_lookup l
                   ON nullif(trim(c.lender_name), '') IS NOT DISTINCT FROM l.raw_name
                  AND nullif(trim(c.lender_id), '') IS NOT DISTINCT FROM l.raw_id
                  AND {identity} IS NOT DISTINCT FROM l.raw_ident"""
-            params = [reporting_period, platform_name, keys]
-            total = db.execute(f"SELECT count(*) {join_sql} WHERE {where}", params).fetchone()[0]
+            where = "c.reporting_period=? AND c.platform_name=?"
+            params = [reporting_period, platform_name]
+            total = target["loan_count"]
             rows = db.execute(f"""SELECT c.borrower_name, c.borrower_ref, c.borrower_identity_no, c.loan_id, c.contract_no,
-                c.quality_code, c.outstanding_amount, c.source_file, c.source_row_no, c.installment_type_code {join_sql} WHERE {where}
+                c.quality_code, c.outstanding_amount, c.source_file, c.source_row_no, c.installment_type_code,
+                c.credit_grade, c.platform_fee_amount, c.lender_interest_amount, c.principal_amount, c.tenor_value
+                {join_sql} WHERE {where}
                 ORDER BY c.borrower_name, c.source_file, c.source_row_no LIMIT ? OFFSET ?""",
                 [*params, limit, offset]).fetchall()
         finally:
@@ -1741,7 +1714,10 @@ def lender_kol_loans(reporting_period: date, platform_name: str, lender_ref: str
     return {"items": [{"borrower_name": row[0], "borrower_ref": row[1], "borrower_identity_no": row[2],
               "loan_id": row[3], "contract_no": row[4], "quality_code": row[5],
               "outstanding_amount": str(row[6]) if row[6] is not None else None,
-              "source_file": row[7], "source_row_no": row[8], "installment_type_code": installment_type_label(row[9])} for row in rows],
+              "source_file": row[7], "source_row_no": row[8], "installment_type_code": installment_type_label(row[9]),
+              "credit_grade": row[10], "platform_fee_amount": str(row[11]) if row[11] is not None else None,
+              "lender_interest_amount": str(row[12]) if row[12] is not None else None,
+              "principal_amount": str(row[13]) if row[13] is not None else None, "tenor_value": row[14]} for row in rows],
             "total": total, "offset": offset, "limit": limit}
 
 
@@ -1757,12 +1733,16 @@ def borrower_loans(reporting_period: date, borrower_key: str, platforms_json: st
         total = db.execute(f"SELECT count(*) FROM current_loans WHERE {where}", params).fetchone()[0]
         rows = db.execute(f"""SELECT platform_name, lender_name, loan_id, contract_no, quality_code,
             days_past_due, outstanding_amount, source_file, source_row_no, borrower_identity_no,
-            installment_type_code FROM current_loans WHERE {where}
+            installment_type_code, credit_grade, platform_fee_amount, lender_interest_amount,
+            principal_amount, tenor_value FROM current_loans WHERE {where}
             ORDER BY platform_name, submission_id, source_row_no LIMIT ? OFFSET ?""", [*params, limit, offset]).fetchall()
     return {"total": total, "items": [{"platform_name": r[0], "lender_name": r[1], "loan_id": r[2],
         "contract_no": r[3], "quality_code": r[4], "days_past_due": r[5],
         "outstanding_amount": str(r[6]) if r[6] is not None else None, "source_file": r[7], "source_row_no": r[8],
-        "borrower_identity_no": r[9], "installment_type_code": installment_type_label(r[10])} for r in rows]}
+        "borrower_identity_no": r[9], "installment_type_code": installment_type_label(r[10]),
+        "credit_grade": r[11], "platform_fee_amount": str(r[12]) if r[12] is not None else None,
+        "lender_interest_amount": str(r[13]) if r[13] is not None else None,
+        "principal_amount": str(r[14]) if r[14] is not None else None, "tenor_value": r[15]} for r in rows]}
 
 
 def borrower_export_result(db, reporting_period: date, names: list[str]):
@@ -1803,6 +1783,8 @@ def export_dashboard(payload: ExportRequest):
     from openpyxl.styles import Font, PatternFill
     from openpyxl.styles import Alignment
     from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+    import warnings
 
     if payload.reporting_period.day != 1:
         raise HTTPException(400, "Periode harus dimulai pada tanggal pertama bulan.")
@@ -1880,11 +1862,26 @@ def export_dashboard(payload: ExportRequest):
         sheet.append(cells)
 
     def finalize_filters(entries):
-        for entry in entries:
+        for index, entry in enumerate(entries, 1):
             sheet = entry["sheet"]
             end = get_column_letter(len(entry["headers"]))
             reference = f"A{entry['header_row']}:{end}{entry['last_row']}"
-            sheet.auto_filter.ref = reference
+            if entry["last_row"] > entry["header_row"]:
+                table = Table(displayName=f"DashboardTable{index}", ref=reference)
+                table._initialise_columns()
+                seen_headers: dict[str, int] = {}
+                for column, heading in zip(table.tableColumns, entry["headers"]):
+                    name = str(heading).strip() or "Kolom"
+                    seen_headers[name] = seen_headers.get(name, 0) + 1
+                    column.name = name if seen_headers[name] == 1 else f"{name} ({seen_headers[name]})"
+                table.tableStyleInfo = TableStyleInfo(
+                    name="TableStyleMedium2", showFirstColumn=False,
+                    showLastColumn=False, showRowStripes=True, showColumnStripes=False)
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message="In write-only mode you must add table columns manually")
+                    sheet.add_table(table)
+            else:
+                sheet.auto_filter.ref = reference
 
     temporary = None
     try:
@@ -1982,6 +1979,7 @@ def export_dashboard(payload: ExportRequest):
             dashboard_section("Ringkasan Analisis")
             kpi_headers = ["Indikator", "Nilai", "Outstanding (Rp)", "Penjelasan"]
             kpi_entry = dashboard_table(kpi_headers)
+            filter_entries.append(kpi_entry)
             for row in (
                 ["Total outstanding", matrix_total, matrix_total, "Jumlah outstanding pada platform yang dipilih"],
                 ["TWP 90", f"{matrix_twp90 * 100 / matrix_total:.2f}%" if matrix_total else "—", matrix_twp90, "DPD >90 hari ÷ total outstanding platform terpilih"],
@@ -1994,6 +1992,7 @@ def export_dashboard(payload: ExportRequest):
             dashboard_section("Perbandingan TWP 90 dan NPF")
             matrix_headers = ["Tingkat Kualitas", "Kriteria Hari", "TWP Outstanding (Rp)", "TWP Rasio (%)", "Kolektibilitas & Hari", "NPF Outstanding (Rp)", "NPF Rasio (%)"]
             matrix_entry = dashboard_table(matrix_headers)
+            filter_entries.append(matrix_entry)
             grade_rows = [
                 ("1. Lancar", "0", "Tepat Waktu (0 Hari)", "Kol 1 (Lancar) (Tepat Waktu (0 Hari))"),
                 ("2. Dalam Perhatian Khusus (DPK)", "1–30", "1–30 Hari Kalender", "Kol 2 (Dalam Perhatian Khusus) (1–90 Hari Kalender)"),
@@ -2034,6 +2033,7 @@ def export_dashboard(payload: ExportRequest):
                 platform_total = item["outstanding_amount"] or 0
                 dashboard_section(f"Pendanaan · {platform_name} · Rp {platform_total:,.0f}")
                 share_entry = dashboard_table(["Lender", "Porsi platform (%)"])
+                filter_entries.append(share_entry)
                 for lender in platform_lenders:
                     share = (lender["outstanding_amount"] * 100 / platform_total) if platform_total else 0
                     append_dashboard(share_entry, [lender["lender_name"], share])
@@ -2045,6 +2045,7 @@ def export_dashboard(payload: ExportRequest):
 
                 lender_kol_headers = ["Lender", "Outstanding (Rp)", "Porsi platform (%)", "KOL", "Porsi borrower KOL (%)", "Jumlah borrower", "Porsi outstanding KOL (%)", "Jumlah pinjaman"]
                 lender_kol_entry = dashboard_table(lender_kol_headers)
+                filter_entries.append(lender_kol_entry)
                 for lender in platform_lenders:
                     for quality in lender["quality_codes"]:
                         borrower_percent = (quality["borrower_count"] * 100 / lender["borrower_count"]
@@ -2099,89 +2100,176 @@ def export_dashboard(payload: ExportRequest):
             temporary.unlink(missing_ok=True)
 
 
-@app.post("/api/v1/exports/loans-csv")
-def export_loans_csv(payload: ExportRequest):
+@app.post("/api/v1/exports/loans-xlsx")
+def export_loans_xlsx(payload: ExportRequest):
     if payload.reporting_period.day != 1:
         raise HTTPException(400, "Periode harus dimulai pada tanggal pertama bulan.")
     names = selected_platforms(json.dumps(payload.platforms))
     destination = Path(payload.path).expanduser().resolve()
-    if destination.suffix.lower() != '.csv' or not destination.parent.is_dir() or destination.is_relative_to(DATA_DIR.resolve()):
-        raise HTTPException(400, "Pilih file CSV di luar direktori data sesi aplikasi.")
-    temporary = None
-    try:
+    headers = ['Platform', 'Lender', 'Borrower', 'NIK', 'ID pinjaman', 'Kontrak', 'Credit grade',
+               'Tipe angsuran', 'Biaya platform', 'Bunga pemberi dana', 'Pokok pendanaan',
+               'Tenor (hari)', 'DPD', 'Outstanding', 'KOL', 'File sumber', 'Baris sumber', 'Periode']
+
+    def rows():
         with DB_LOCK, database_connection() as db:
-            if any(Path(row[0]).expanduser().resolve() == destination for row in db.execute('SELECT source_path FROM source_files').fetchall()):
-                raise HTTPException(400, "File sumber tidak boleh ditimpa oleh ekspor.")
             cursor = db.execute("""SELECT platform_name, lender_name, borrower_name, borrower_identity_no, loan_id, contract_no,
                 credit_grade, installment_type_code, platform_fee_amount, lender_interest_amount, principal_amount, tenor_value,
                 days_past_due, outstanding_amount, quality_code, source_file, source_row_no, reporting_period
                 FROM current_loans WHERE reporting_period=? AND (NOT ? OR platform_name IN (SELECT UNNEST(?::VARCHAR[])))
                 ORDER BY platform_name, submission_id, source_row_no""", [payload.reporting_period, bool(names), names])
-            count = 0
-            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8-sig', newline='', dir=destination.parent, suffix='.csv', delete=False) as temp:
-                temporary = Path(temp.name)
-                writer = csv.writer(temp)
-                writerow = writer.writerow
-                safe_cell = _safe_cell
-                writerow(['Platform', 'Lender', 'Borrower', 'NIK', 'ID pinjaman', 'Kontrak', 'Credit grade', 'Tipe angsuran',
-                          'Biaya platform', 'Bunga pemberi dana', 'Pokok pendanaan', 'Tenor (hari)', 'DPD', 'Outstanding',
-                          'KOL', 'File sumber', 'Baris sumber', 'Periode'])
-                while batch := cursor.fetchmany(5000):
-                    for row in batch:
-                        values = list(row)
-                        values[7] = installment_type_label(values[7])
-                        writerow([safe_cell(value) for value in values])
-                        count += 1
-            os.replace(temporary, destination)
-            temporary = None
-            db.execute("INSERT INTO audit_events VALUES (?, 'export_completed', ?, current_timestamp)",
-                       [str(uuid.uuid4()), json.dumps({'period': payload.reporting_period.isoformat(), 'loan_rows': count, 'format': 'csv'})])
-        return {'status': 'complete', 'loan_rows': count}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(500, "Ekspor gagal. Periksa izin dan ruang penyimpanan tujuan.") from exc
+            while batch := cursor.fetchmany(5000):
+                for row in batch:
+                    values = list(row)
+                    values[7] = installment_type_label(values[7])
+                    yield values
+
+    count = _export_filtered_xlsx(destination, headers, rows(), "export_completed",
+                                  {'period': payload.reporting_period.isoformat(), 'format': 'xlsx'},
+                                  sheet_name="Pinjaman")
+    return {'status': 'complete', 'loan_rows': count}
+
+
+def _write_xlsx_workbook(destination: Path, sheet_name: str, headers: list[str], rows) -> int:
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+    import warnings
+
+    max_data_rows = 1_048_575
+    header_font = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill(fill_type="solid", fgColor="315C50")
+    amount_format = '"Rp" #,##0.00;[Red]("Rp" #,##0.00);-'
+
+    def column_width(header: str) -> int:
+        label = header.casefold()
+        if "nik" in label:
+            return 20
+        if "file" in label or "sumber" in label or "error" in label or "peringatan" in label:
+            return 38
+        if "borrower" in label or "lender" in label or "platform" in label:
+            return 28
+        if "kriteria" in label or "kol per" in label:
+            return 42
+        return min(max(len(header) + 3, 14), 32)
+
+    def safe_header_names():
+        seen: dict[str, int] = {}
+        values = []
+        for index, header in enumerate(headers, 1):
+            name = str(header).strip() or f"Kolom {index}"
+            seen[name] = seen.get(name, 0) + 1
+            values.append(name if seen[name] == 1 else f"{name} ({seen[name]})")
+        return values
+
+    workbook = Workbook(write_only=True)
+    workbook.properties.title = f"Ekspor {sheet_name}"
+    workbook.properties.subject = "Nominatif Analyst"
+    part = 0
+    sheet = None
+    row_count = 0
+    total_rows = 0
+    table_headers = safe_header_names()
+
+    def new_sheet():
+        nonlocal part, sheet, row_count
+        part += 1
+        actual_name = sheet_name[:27] if part == 1 else f"{sheet_name[:24]} {part}"
+        sheet = workbook.create_sheet(actual_name)
+        sheet.freeze_panes = "A2"
+        sheet.sheet_view.showGridLines = False
+        for index, header in enumerate(headers, 1):
+            sheet.column_dimensions[get_column_letter(index)].width = column_width(str(header))
+        header_row = []
+        for header in headers:
+            cell = WriteOnlyCell(sheet, value=header)
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = Alignment(wrap_text=True, vertical="center")
+            header_row.append(cell)
+        sheet.append(header_row)
+        sheet.row_dimensions[1].height = 30
+        row_count = 0
+
+    def finish_sheet():
+        if sheet is None:
+            return
+        end_column = get_column_letter(len(headers))
+        last_row = row_count + 1
+        if row_count:
+            table = Table(displayName=f"ExportTable{part}", ref=f"A1:{end_column}{last_row}")
+            table._initialise_columns()
+            for column, name in zip(table.tableColumns, table_headers):
+                column.name = name
+            table.tableStyleInfo = TableStyleInfo(
+                name="TableStyleMedium2", showFirstColumn=False,
+                showLastColumn=False, showRowStripes=True, showColumnStripes=False)
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="In write-only mode you must add table columns manually")
+                sheet.add_table(table)
+        else:
+            sheet.auto_filter.ref = f"A1:{end_column}1"
+
+    new_sheet()
+    for values in rows:
+        if row_count >= max_data_rows:
+            finish_sheet()
+            new_sheet()
+        output = []
+        for header, value in zip(headers, values):
+            label = str(header).casefold()
+            if isinstance(value, str) and any(token in label for token in ("outstanding", "biaya", "bunga", "pokok", "nominal")):
+                try:
+                    value = Decimal(value)
+                except InvalidOperation:
+                    pass
+            cell = WriteOnlyCell(sheet, value=_safe_cell(value))
+            if any(token in label for token in ("outstanding", "biaya", "bunga", "pokok", "nominal")):
+                cell.number_format = amount_format
+            cell.alignment = Alignment(vertical="top", wrap_text=isinstance(value, str))
+            output.append(cell)
+        sheet.append(output)
+        row_count += 1
+        total_rows += 1
+    finish_sheet()
+
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".xlsx", delete=False) as temp:
+            temporary = Path(temp.name)
+        workbook.save(temporary)
+        os.replace(temporary, destination)
+        temporary = None
+        return total_rows
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 
 
-def _export_filtered_csv(destination: Path, headers: list[str], rows, event: str, details: dict[str, Any]) -> int:
-    if destination.suffix.lower() != ".csv" or not destination.parent.is_dir():
-        raise HTTPException(400, "Pilih lokasi dan nama file CSV yang valid.")
+def _export_filtered_xlsx(destination: Path, headers: list[str], rows, event: str,
+                          details: dict[str, Any], sheet_name: str = "Data") -> int:
+    if destination.suffix.lower() != ".xlsx" or not destination.parent.is_dir():
+        raise HTTPException(400, "Pilih lokasi dan nama file Excel yang valid.")
     if destination.is_relative_to(DATA_DIR.resolve()):
         raise HTTPException(400, "Simpan ekspor di luar direktori data sesi aplikasi.")
-    temporary = None
-    count = 0
     try:
         with DB_LOCK, database_connection() as db:
             if any(Path(row[0]).expanduser().resolve() == destination
                    for row in db.execute("SELECT source_path FROM source_files").fetchall()):
                 raise HTTPException(400, "File sumber tidak boleh ditimpa oleh ekspor.")
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8-sig", newline="",
-                                             dir=destination.parent, suffix=".csv", delete=False) as temp:
-                temporary = Path(temp.name)
-                writer = csv.writer(temp)
-                writer.writerow(headers)
-                for row in rows:
-                    writer.writerow([_safe_cell(value) for value in row])
-                    count += 1
-            os.replace(temporary, destination)
-            temporary = None
+            count = _write_xlsx_workbook(destination, sheet_name, headers, rows)
             db.execute("INSERT INTO audit_events VALUES (?, ?, ?, current_timestamp)",
-                       [str(uuid.uuid4()), event, json.dumps({**details, "rows": count})])
+                       [str(uuid.uuid4()), event, json.dumps({**details, "rows": count, "format": "xlsx"})])
         return count
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(500, "Ekspor gagal. Periksa izin dan ruang penyimpanan tujuan.") from exc
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
 
 
-@app.post("/api/v1/exports/borrowers-csv")
-def export_borrowers_csv(payload: FilteredExportRequest):
+@app.post("/api/v1/exports/borrowers-xlsx")
+def export_borrowers_xlsx(payload: FilteredExportRequest):
     if payload.reporting_period.day != 1:
         raise HTTPException(400, "Periode harus dimulai pada tanggal pertama bulan.")
     names = selected_platforms(json.dumps(payload.platforms))
@@ -2209,16 +2297,16 @@ def export_borrowers_csv(payload: FilteredExportRequest):
                 break
 
     destination = Path(payload.path).expanduser().resolve()
-    count = _export_filtered_csv(destination,
+    count = _export_filtered_xlsx(destination,
         ["Borrower", "NIK", "Total outstanding", "Jumlah platform", "Platform", "KOL per platform", "Kriteria terpenuhi"],
         rows(), "borrower_export_completed",
         {"period": payload.reporting_period.isoformat(), "platforms": names,
-         "search": payload.search, "criteria": payload.criteria})
+          "search": payload.search, "criteria": payload.criteria})
     return {"status": "complete", "borrower_rows": count}
 
 
-@app.post("/api/v1/exports/lender-borrowers-csv")
-def export_lender_borrowers_csv(payload: LenderEvidenceExportRequest):
+@app.post("/api/v1/exports/lender-borrowers-xlsx")
+def export_lender_borrowers_xlsx(payload: LenderEvidenceExportRequest):
     if payload.reporting_period.day != 1:
         raise HTTPException(400, "Periode harus dimulai pada tanggal pertama bulan.")
 
@@ -2230,18 +2318,25 @@ def export_lender_borrowers_csv(payload: LenderEvidenceExportRequest):
             for item in page["items"]:
                 yield [
                     item["borrower_name"], item.get("borrower_identity_no"), item["loan_id"], item["contract_no"],
-                    item["installment_type_code"], item["quality_code"], item["outstanding_amount"],
-                    item["source_file"], item["source_row_no"],
+                    item["installment_type_code"], item["quality_code"],
+                    Decimal(item["outstanding_amount"]) if item["outstanding_amount"] is not None else None,
+                    item["source_file"], item["source_row_no"], item["credit_grade"],
+                    Decimal(item["platform_fee_amount"]) if item["platform_fee_amount"] is not None else None,
+                    Decimal(item["lender_interest_amount"]) if item["lender_interest_amount"] is not None else None,
+                    Decimal(item["principal_amount"]) if item["principal_amount"] is not None else None,
+                    item["tenor_value"],
                 ]
             offset += len(page["items"])
             if offset >= page["total"] or not page["items"]:
                 break
 
     destination = Path(payload.path).expanduser().resolve()
-    count = _export_filtered_csv(destination,
+    count = _export_filtered_xlsx(destination,
         ["Borrower", "NIK", "ID pinjaman", "Nomor kontrak", "Tipe angsuran", "KOL",
-         "Outstanding", "File sumber", "Baris sumber"], rows(), "lender_borrower_export_completed",
-        {"period": payload.reporting_period.isoformat(), "platform": payload.platform_name})
+         "Outstanding", "File sumber", "Baris sumber", "Credit Grade", "Biaya platform",
+         "Bunga pemberi dana", "Pokok pendanaan", "Tenor"], rows(), "lender_borrower_export_completed",
+        {"period": payload.reporting_period.isoformat(), "platform": payload.platform_name},
+        sheet_name="Borrower Lender")
     return {"status": "complete", "loan_rows": count}
 
 

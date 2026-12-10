@@ -139,19 +139,22 @@ class DesktopCoreTests(unittest.TestCase):
     def test_validation_report_saves_warnings_and_protects_source_files(self):
         source = self.create_csv('=source.csv', [['Lender', 'invalid', 'not a number', '9', 'DPD']])
         main.imports_discover(main.DiscoverRequest(paths=[str(source)]))
-        destination = self.root.parent / 'validation-report.csv'
+        destination = self.root.parent / 'validation-report.xlsx'
         item = main.ValidationItem(file_name='=source.csv', platform_name='=Platform', reporting_period='2026-10',
             valid=False, source_rows=1, accepted_rows=1, warning_count=1,
             warnings=[{'row': 2, 'field': 'outstanding_amount', 'reason': 'Nilai tidak valid'}], errors=['Header tidak valid'])
         result = main.export_validation_report(main.ValidationReportRequest(path=str(destination), items=[item]))
         self.assertEqual(result, {'status': 'complete', 'files': 1})
-        with destination.open(encoding='utf-8-sig', newline='') as report:
-            rows = list(csv.reader(report))
+        report = load_workbook(destination, data_only=True)
+        rows = list(report.active.values)
         self.assertEqual(len(rows), 3)
         self.assertEqual(rows[1][0], "'=source.csv")
         self.assertEqual(rows[1][1], "'=Platform")
-        self.assertEqual(rows[1][8:11], ['2', 'outstanding_amount', 'Nilai tidak valid'])
+        self.assertEqual(rows[1][8:11], (2, 'outstanding_amount', 'Nilai tidak valid'))
         self.assertEqual(rows[2][-1], 'Header tidak valid')
+        self.assertEqual(report.active.freeze_panes, 'A2')
+        self.assertTrue(report.active.tables)
+        report.close()
         with self.assertRaises(HTTPException):
             main.export_validation_report(main.ValidationReportRequest(path=str(source), items=[item]))
 
@@ -387,8 +390,9 @@ class DesktopCoreTests(unittest.TestCase):
                 lenders = list(book['Lender KOL'].values)
                 self.assertEqual(len(lenders), 3)
                 self.assertIn("'=bad()", [row[1] for row in lenders[1:]])
-                self.assertFalse(book['Dashboard']._tables)
-                self.assertTrue(all(not sheet._tables for sheet in book.worksheets))
+                self.assertTrue(book['Dashboard']._tables)
+                self.assertTrue(book['Ringkasan']._tables)
+                self.assertTrue(book['Lender KOL']._tables)
                 self.assertTrue(all('Borrower' not in name and 'Pinjaman' not in name for name in book.sheetnames))
             finally:
                 book.close()
@@ -531,7 +535,8 @@ class DesktopCoreTests(unittest.TestCase):
         self.assertAlmostEqual(kol['1']['outstanding_share_percent'], 100 / 3)
         self.assertEqual(kol[None]['borrower_count'], 1)
 
-        page = main.lender_kol_loans(date(2026, 10, 1), 'A', lender['lender_ref'], offset=1, limit=1)
+        with patch.object(main, '_lender_kol_distribution', side_effect=AssertionError("expected cached lender distribution")):
+            page = main.lender_kol_loans(date(2026, 10, 1), 'A', lender['lender_ref'], offset=1, limit=1)
         self.assertEqual(page['total'], 2)
         self.assertEqual(len(page['items']), 1)
         self.assertEqual(page['items'][0]['source_row_no'], 2)
@@ -579,25 +584,28 @@ class DesktopCoreTests(unittest.TestCase):
         jago_loans = main.lender_kol_loans(date(2026, 10, 1), 'A', by_name['PT BANK JAGO Tbk']['lender_ref'])
         self.assertEqual(jago_loans['total'], 3)
 
-    def test_csv_export_scopes_rows_and_protects_source(self):
+    def test_loan_xlsx_export_scopes_rows_and_protects_source(self):
         from uuid import uuid4
         first = self.create_csv('first.csv', [['=formula', '1234560101900001', '100', '1', '0']])
         second = self.create_csv('second.csv', [['Lender', '1234560101900001', '200', '3', '91']])
         self.commit(first, 'A')
         self.commit(second, 'B')
-        target = self.root.parent / f'{uuid4()}.csv'
+        target = self.root.parent / f'{uuid4()}.xlsx'
         try:
-            result = main.export_loans_csv(main.ExportRequest(path=str(target), reporting_period='2026-10-01', platforms=['A']))
+            result = main.export_loans_xlsx(main.ExportRequest(path=str(target), reporting_period='2026-10-01', platforms=['A']))
             self.assertEqual(result['loan_rows'], 1)
-            with target.open(encoding='utf-8-sig', newline='') as handle:
-                rows = list(csv.reader(handle))
+            book = load_workbook(target, data_only=True)
+            rows = list(book.active.values)
             self.assertEqual(len(rows), 2)
             self.assertEqual(rows[1][0], 'A')
             self.assertEqual(rows[1][1], "'=formula")
             self.assertEqual(rows[0][3], 'NIK')
             self.assertEqual(rows[1][3], '1234560101900001')
+            self.assertTrue(book.active.tables)
+            self.assertEqual(book.active.freeze_panes, 'A2')
+            book.close()
             with self.assertRaises(HTTPException):
-                main.export_loans_csv(main.ExportRequest(path=str(first), reporting_period='2026-10-01'))
+                main.export_loans_xlsx(main.ExportRequest(path=str(first), reporting_period='2026-10-01'))
         finally:
             target.unlink(missing_ok=True)
 
@@ -634,16 +642,31 @@ class DesktopCoreTests(unittest.TestCase):
         with path.open('w', newline='', encoding='utf-8') as handle:
             writer = csv.writer(handle)
             writer.writerow([
-                'Nama Pemberi Dana', 'Nomor Identitas Penerima Dana',
-                'Nominal Sisa Pendanaan Berjalan', 'Kode Kualitas Pendanaan',
-                'Kode Tipe Angsuran',
+                'Nama Pemberi Dana', 'Nomor Identitas Penerima Dana', 'Tanggal Lahir',
+                'Nominal Sisa Pendanaan Berjalan', 'Kode Kualitas Pendanaan', 'Credit Grade',
+                'Nominal Biaya Platform', 'Nominal Bunga Yang Diterima Pemberi Dana',
+                'Pokok Pendanaan', 'Tenor', 'Kode Tipe Angsuran',
             ])
-            writer.writerow(['Lender', '1234560101900001', '100', '1', '20'])
+            writer.writerow(['Lender', '1234560101900001', '1990-01-01', '100', '1', 'A+', '10', '20', '1000', '30', '20'])
         self.assertEqual(self.commit(path)['committed'], 1)
         lender = main.lender_kol_distribution(date(2026, 10, 1))['items'][0]
         result = main.lender_kol_loans(date(2026, 10, 1), 'Platform A', lender['lender_ref'])
         self.assertEqual(result['items'][0]['borrower_identity_no'], '1234560101900001')
         self.assertEqual(result['items'][0]['installment_type_code'], 'Bullet Payment')
+        self.assertEqual(result['items'][0]['credit_grade'], 'A+')
+        self.assertEqual(result['items'][0]['platform_fee_amount'], '10.00')
+        self.assertEqual(result['items'][0]['lender_interest_amount'], '20.00')
+        self.assertEqual(result['items'][0]['principal_amount'], '1000.00')
+        self.assertEqual(result['items'][0]['tenor_value'], '30')
+        with main.database_connection() as db:
+            borrower_key = db.execute("SELECT borrower_match_key FROM current_loans LIMIT 1").fetchone()[0]
+        evidence = main.borrower_loans(date(2026, 10, 1), borrower_key)
+        self.assertEqual(evidence['items'][0]['installment_type_code'], 'Bullet Payment')
+        self.assertEqual(evidence['items'][0]['credit_grade'], 'A+')
+        self.assertEqual(evidence['items'][0]['platform_fee_amount'], '10.00')
+        self.assertEqual(evidence['items'][0]['lender_interest_amount'], '20.00')
+        self.assertEqual(evidence['items'][0]['principal_amount'], '1000.00')
+        self.assertEqual(evidence['items'][0]['tenor_value'], '30')
 
     def test_filtered_borrower_and_lender_exports_include_all_scoped_rows(self):
         path = self.root / 'filtered-exports.csv'
@@ -658,26 +681,34 @@ class DesktopCoreTests(unittest.TestCase):
             writer.writerow(['Lender', '1234560101900002', '100', '1', '0', '10'])
         self.assertEqual(self.commit(path)['committed'], 1)
         lender = main.lender_kol_distribution(date(2026, 10, 1))['items'][0]
-        borrower_path = self.root.parent / 'borrowers.csv'
-        lender_path = self.root.parent / 'lender-borrowers.csv'
+        borrower_path = self.root.parent / 'borrowers.xlsx'
+        lender_path = self.root.parent / 'lender-borrowers.xlsx'
         try:
-            borrower_result = main.export_borrowers_csv(main.FilteredExportRequest(
+            borrower_result = main.export_borrowers_xlsx(main.FilteredExportRequest(
                 path=str(borrower_path), reporting_period='2026-10-01', platforms=['Platform A'],
                 criteria=['kol_3_5']))
             self.assertEqual(borrower_result['borrower_rows'], 1)
-            with borrower_path.open(encoding='utf-8-sig', newline='') as handle:
-                borrower_rows = list(csv.reader(handle))
+            from openpyxl import load_workbook
+            borrower_workbook = load_workbook(borrower_path, data_only=True)
+            borrower_rows = list(borrower_workbook.active.iter_rows(values_only=True))
+            self.assertTrue(borrower_workbook.active.tables)
+            self.assertEqual(borrower_workbook.active.freeze_panes, 'A2')
+            borrower_workbook.close()
+            self.assertEqual(borrower_rows[0][1], 'NIK')
             self.assertEqual(borrower_rows[1][1], '1234560101900001')
 
-            lender_result = main.export_lender_borrowers_csv(main.LenderEvidenceExportRequest(
+            lender_result = main.export_lender_borrowers_xlsx(main.LenderEvidenceExportRequest(
                 path=str(lender_path), reporting_period='2026-10-01',
                 platform_name='Platform A', lender_ref=lender['lender_ref']))
             self.assertEqual(lender_result['loan_rows'], 2)
-            with lender_path.open(encoding='utf-8-sig', newline='') as handle:
-                lender_rows = list(csv.reader(handle))
+            lender_workbook = load_workbook(lender_path, data_only=True)
+            lender_rows = list(lender_workbook.active.iter_rows(values_only=True))
             self.assertEqual(len(lender_rows), 3)
             self.assertEqual(lender_rows[1][4], 'Bullet Payment')
             self.assertEqual(lender_rows[1][1], '1234560101900001')
+            self.assertTrue(lender_workbook.active.tables)
+            self.assertEqual(lender_workbook.active.freeze_panes, 'A2')
+            lender_workbook.close()
         finally:
             borrower_path.unlink(missing_ok=True)
             lender_path.unlink(missing_ok=True)

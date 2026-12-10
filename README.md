@@ -27,7 +27,7 @@
 - **Eksposur borrower:** cari dan filter borrower berdasarkan jumlah platform, outstanding, KOL 3–5, serta perbedaan KOL dalam atau lintas platform. NIK ditampilkan lengkap; lindungi ekspor dan akses perangkat.
 - **Analisis lokal:** layanan Python dan database DuckDB berjalan di perangkat. Sesi baru dimulai kosong setiap aplikasi dibuka kembali.
 
-Tautan SharePoint publik Anyone dengan host sharepoint.com dapat digunakan untuk mengambil CSV/XLSX ke staging lokal. Tautan yang memerlukan login dan tautan pendek OneDrive belum didukung. Ekspor XLSX dashboard, daftar pinjaman, dan riwayat submission tersedia pada source terbaru; parser lengkap, ekspor lain, dan fitur lain dari aplikasi web masih dalam pengerjaan. Status dan batasan setiap bagian tersedia di [status implementasi](docs/implementation-status.md).
+  Tautan SharePoint publik Anyone dengan host sharepoint.com dapat digunakan untuk mengambil CSV/XLSX ke staging lokal. Tautan yang memerlukan login dan tautan pendek OneDrive belum didukung. Semua aksi ekspor yang tersedia menghasilkan workbook XLSX berformat tabel; batas dan status tiap bagian tersedia di [status implementasi](docs/implementation-status.md).
 
 ## Privasi dan sesi
 
