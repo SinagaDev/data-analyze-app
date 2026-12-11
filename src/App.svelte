@@ -807,14 +807,14 @@
       </section>
 
       <section class="analysis-section dashboard-card radar-matrix" aria-label="Matriks Komparasi Head-to-Head TWP vs NPF">
-        <div class="dashboard-card-heading"><div><h3>Grade, Manfaat Ekonomi, dan Kualitas Pendanaan</h3><p>Data ditampilkan untuk satu platform saja. ME memakai rumus pada spesifikasi; label % p.a. dipertahankan sesuai permintaan.</p></div>
+        <div class="dashboard-card-heading"><div><h3>Grade, Manfaat Ekonomi, dan Kualitas Pendanaan</h3><p>Data ditampilkan untuk satu platform saja. ME dihitung sebagai rata-rata harian sesuai rumus pada spesifikasi.</p></div>
           <label class="matrix-platform-picker">Platform
             <select class="meta-input" value={dashboardMatrixPlatforms[0] ?? ''} onchange={(event) => { const value = event.currentTarget.value; dashboardMatrixPlatforms = value ? [value] : []; void refreshGradeMe(dashboardRequest, dashboardMonth, value) }}>
               {#each allDashboard?.platforms.filter(platform => platform.loan_rows > 0) ?? [] as platform}<option value={platform.platform_name}>{platform.platform_name}</option>{/each}
             </select>
           </label>
         </div>
-        <div class="table-wrap matrix-scroll"><table class="head-to-head-table"><thead><tr><th>Grade</th><th>Rata-rata ME (% p.a.)</th><th>Total OS</th><th>KOL 1</th><th>KOL 2</th><th>KOL 3</th><th>KOL 4</th><th>KOL 5</th></tr></thead><tbody>
+        <div class="table-wrap matrix-scroll"><table class="head-to-head-table"><thead><tr><th>Grade</th><th>Rata-rata ME (%/hari)</th><th>Total OS</th><th>KOL 1</th><th>KOL 2</th><th>KOL 3</th><th>KOL 4</th><th>KOL 5</th></tr></thead><tbody>
           {#each gradeMeItems as item (item.grade)}<tr><th>{item.grade}</th><td>{item.average_me_percent === null ? 'N/A' : `${item.average_me_percent.toFixed(4)}%`}</td><td class="text-right">{money(item.total_outstanding)}</td>{#each ['1','2','3','4','5'] as kol}<td class="text-right">{item.kol_shares[kol] === null ? 'N/A' : `${item.kol_shares[kol]?.toFixed(2)}%`}</td>{/each}</tr>{/each}
         </tbody></table></div>
         <div class="table-wrap matrix-scroll"><table class="head-to-head-table"><thead><tr><th>Grade</th><th>TWP 90</th><th>Rasio TWP 90</th><th>NPF</th><th>Rasio NPF</th></tr></thead><tbody>
