@@ -109,7 +109,7 @@ jobs:
           retention-days: 14
 
   release:
-    name: Publish prerelease
+    name: Publish release
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -131,8 +131,15 @@ jobs:
       - name: Create updater manifest
         run: python scripts/create-updater-manifest.py release-assets "$RELEASE_TAG" "${{ github.repository }}"
 
-      - name: Create prerelease
-        run: gh release view "$RELEASE_TAG" >/dev/null 2>&1 || gh release create "$RELEASE_TAG" --prerelease --generate-notes
+      - name: Create release
+        run: |
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              gh release create "$RELEASE_TAG" --prerelease --generate-notes
+            else
+              gh release create "$RELEASE_TAG" --generate-notes
+            fi
+          fi
 
       - name: Publish installers and updater manifest
         run: find release-assets -type f -print0 | xargs -0 gh release upload "$RELEASE_TAG" --clobber

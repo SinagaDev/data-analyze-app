@@ -24,8 +24,24 @@ export type Candidate = {
 type Bootstrap = { base_url: string; token: string }
 
 let bootstrapPromise: Promise<Bootstrap> | undefined
+async function waitForBootstrap(): Promise<Bootstrap> {
+  for (let attempt = 0; attempt < 120; attempt++) {
+    try {
+      return await invoke<Bootstrap>('local_service')
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (!message.includes('sedang dimulai')) throw new Error(message)
+      await new Promise(resolve => setTimeout(resolve, 250))
+    }
+  }
+  throw new Error('Layanan analisis lokal tidak merespons tepat waktu.')
+}
+
 function bootstrap() {
-  bootstrapPromise ??= invoke<Bootstrap>('local_service')
+  bootstrapPromise ??= waitForBootstrap().catch(error => {
+    bootstrapPromise = undefined
+    throw error
+  })
   return bootstrapPromise
 }
 

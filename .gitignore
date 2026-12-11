@@ -1,5 +1,10 @@
 node_modules/
 dist/
+outputs/
+release-assets/
+**/__pycache__/
+*.py[cod]
+.DS_Store
 backend/.venv/
 backend/build/
 backend/dist/

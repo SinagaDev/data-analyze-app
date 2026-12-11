@@ -237,7 +237,8 @@ class DesktopCoreTests(unittest.TestCase):
         prefix = header + 'x' * (65535 - len(header.encode('utf-8')))
         path.write_bytes((prefix + '€' + ',1234560101900001,100\n').encode('utf-8'))
         _, rows, _, _ = main.iter_source_rows(path)
-        self.assertTrue(next(rows)[1][0].endswith('€'))
+        with main.closing(rows):
+            self.assertTrue(next(rows)[1][0].endswith('€'))
 
     def test_custom_header_and_column_mapping_are_used_for_review_and_import(self):
         path = self.root / 'custom.csv'
@@ -415,6 +416,35 @@ class DesktopCoreTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT count(*) FROM current_loans WHERE reporting_period=?', [date(2026, 10, 1)]).fetchone()[0], 0)
         self.assertEqual(main.dashboard_summary(date(2026, 10, 1))['platforms'], [])
         self.assertEqual(main.list_submissions()['items'], [])
+
+    def test_ddmmyyyy_birth_date_and_per_kol_borrower_export_count(self):
+        from uuid import uuid4
+        key, ref = main.borrower_identity_hash('1234560101900001', '01/01/1990')
+        self.assertIsNotNone(key)
+        self.assertEqual(ref, '••••0001')
+        self.assertIsNone(main.borrower_identity_hash('1234560101900001', '02/01/1990')[0])
+
+        rows = [
+            (str(uuid4()), 1, 'A', 'l-1', None, 'Lender A', 'b-1', '••••0001', 'B1', None, None, 'A', 0, 100, 1, 'f.csv', date(2026, 10, 1)),
+            (str(uuid4()), 2, 'A', 'l-1', None, 'Lender A', 'b-2', '••••0002', 'B2', None, None, 'A', 0, 100, 1, 'f.csv', date(2026, 10, 1)),
+            (str(uuid4()), 3, 'A', 'l-1', None, 'Lender A', 'b-3', '••••0003', 'B3', None, None, 'A', 91, 50, 3, 'f.csv', date(2026, 10, 1)),
+        ]
+        self.insert_loans(rows)
+        destination = self.root.parent / f'{uuid4()}.xlsx'
+        try:
+            main.export_dashboard(main.ExportRequest(path=str(destination), reporting_period='2026-10-01', matrix_platforms=['A']))
+            book = load_workbook(destination, data_only=True)
+            try:
+                lender_kol_rows = list(book['Lender KOL'].values)[1:]
+                by_kol = {str(r[6]): r[10] for r in lender_kol_rows}
+                self.assertEqual(by_kol['1'], 2)
+                self.assertEqual(by_kol['3'], 1)
+                dash_texts = [str(cell) for row in book['Dashboard'].values for cell in row if cell is not None]
+                self.assertTrue(any('Grade, Manfaat Ekonomi' in t for t in dash_texts))
+            finally:
+                book.close()
+        finally:
+            destination.unlink(missing_ok=True)
 
     def test_export_cannot_overwrite_source_xlsx(self):
         from uuid import uuid4

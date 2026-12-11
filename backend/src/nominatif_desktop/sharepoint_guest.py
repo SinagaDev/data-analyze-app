@@ -163,7 +163,7 @@ class GuestClient:
             if not isinstance(payload, dict):
                 raise RuntimeError("SharePoint mengembalikan metadata Guest dengan format tidak dikenal.")
             return payload
-        raise RuntimeError("SharePoint membatasi permintaan Guest berulang kali; cron akan mencoba lagi.")
+        raise RuntimeError("SharePoint membatasi permintaan Guest berulang kali; coba lagi beberapa saat kemudian.")
 
 
     @staticmethod

@@ -21,6 +21,7 @@ use tauri_plugin_shell::{
 struct ServiceState {
     base_url: Option<String>,
     token: Option<String>,
+    startup_error: Option<String>,
     child: Option<CommandChild>,
     instance_lock: Option<File>,
     data_dir: Option<PathBuf>,
@@ -38,10 +39,13 @@ fn local_service(state: State<'_, Mutex<ServiceState>>) -> Result<ServiceBootstr
     let state = state
         .lock()
         .map_err(|_| "Status layanan tidak tersedia".to_string())?;
-    Ok(ServiceBootstrap {
-        base_url: state.base_url.clone().ok_or("Layanan lokal belum siap")?,
-        token: state.token.clone().ok_or("Layanan lokal belum siap")?,
-    })
+    if let (Some(base_url), Some(token)) = (state.base_url.clone(), state.token.clone()) {
+        return Ok(ServiceBootstrap { base_url, token });
+    }
+    if let Some(error) = state.startup_error.clone() {
+        return Err(error);
+    }
+    Err("Layanan lokal sedang dimulai...".to_string())
 }
 
 #[tauri::command]
@@ -80,20 +84,59 @@ fn clear_previous_session_data(data_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn shutdown_and_purge_data(state: &mut ServiceState) -> Result<(), String> {
-    if let Some(child) = state.child.take() {
-        child.kill().map_err(|error| {
-            format!("Layanan lokal tidak dapat dihentikan sebelum aplikasi ditutup: {error}")
-        })?;
+fn request_graceful_shutdown(base_url: &str, token: &str) {
+    let Some(host_port) = base_url.strip_prefix("http://") else {
+        return;
+    };
+    let Ok(address) = host_port.parse::<SocketAddr>() else {
+        return;
+    };
+    if let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(250)) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+        let request = format!(
+            "POST /api/v1/session/shutdown HTTP/1.1\r\nHost: {host_port}\r\nX-Session-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(request.as_bytes());
+        let mut buf = [0_u8; 64];
+        let _ = stream.read(&mut buf);
     }
-    state.base_url = None;
-    state.token = None;
+    let deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < deadline {
+        if TcpStream::connect_timeout(&address, Duration::from_millis(50)).is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn shutdown_and_purge_data(state: &mut ServiceState) -> Result<(), String> {
+    if let (Some(base_url), Some(token)) = (state.base_url.take(), state.token.take()) {
+        request_graceful_shutdown(&base_url, &token);
+    }
+    if let Some(child) = state.child.take() {
+        let _ = child.kill();
+    }
     state.instance_lock.take();
     if let Some(data_dir) = state.data_dir.take() {
-        match fs::remove_dir_all(data_dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("Data sesi lokal tidak dapat dihapus: {error}")),
+        let mut last_error = None;
+        for _ in 0..10 {
+            match fs::remove_dir_all(&data_dir) {
+                Ok(()) => {
+                    last_error = None;
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    last_error = None;
+                    break;
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        if let Some(error) = last_error {
+            return Err(format!("Data sesi lokal tidak dapat dihapus: {error}"));
         }
     }
     Ok(())
@@ -265,35 +308,43 @@ pub fn run() {
                     }
                 }
             });
-            let (port, instance_id) = match rx.recv_timeout(Duration::from_secs(20)) {
-                Ok(Ok(handshake)) => handshake,
-                Ok(Err(error)) => {
-                    let _ = child.kill();
-                    return Err(std::io::Error::other(error).into());
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "Layanan analisis tidak memberi sinyal siap dalam 20 detik",
-                    )
-                    .into());
-                }
-            };
-            if let Err(error) = wait_for_service(port, &instance_id) {
-                let _ = child.kill();
-                return Err(error.into());
+            {
+                let state = app.state::<Mutex<ServiceState>>();
+                let mut state = state
+                    .lock()
+                    .map_err(|_| std::io::Error::other("Status layanan tidak tersedia"))?;
+                state.token = Some(token);
+                state.child = Some(child);
+                state.instance_lock = Some(instance_lock);
+                state.data_dir = Some(data_dir);
             }
-            println!("Layanan dan database lokal siap di 127.0.0.1:{port}.");
-            let state = app.state::<Mutex<ServiceState>>();
-            let mut state = state
-                .lock()
-                .map_err(|_| std::io::Error::other("Status layanan tidak tersedia"))?;
-            state.base_url = Some(format!("http://127.0.0.1:{port}"));
-            state.token = Some(token);
-            state.child = Some(child);
-            state.instance_lock = Some(instance_lock);
-            state.data_dir = Some(data_dir);
+            let app_handle = app.handle().clone();
+            thread::spawn(move || {
+                let startup = match rx.recv_timeout(Duration::from_secs(30)) {
+                    Ok(Ok((port, instance_id))) => wait_for_service(port, &instance_id).map(|()| port),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err("Layanan analisis tidak memberi sinyal siap dalam 30 detik.".to_string()),
+                };
+                let state = app_handle.state::<Mutex<ServiceState>>();
+                let mut state = match state.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => return,
+                };
+                match startup {
+                    Ok(port) => {
+                        println!("Layanan dan database lokal siap di 127.0.0.1:{port}.");
+                        state.base_url = Some(format!("http://127.0.0.1:{port}"));
+                        state.startup_error = None;
+                    }
+                    Err(error) => {
+                        eprintln!("Startup layanan lokal gagal: {error}");
+                        if let Some(child) = state.child.take() {
+                            let _ = child.kill();
+                        }
+                        state.startup_error = Some(error);
+                    }
+                }
+            });
             Ok(())
         })
         .build(tauri::generate_context!())
