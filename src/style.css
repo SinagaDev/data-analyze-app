@@ -357,16 +357,6 @@ dialog.evidence-modal { width: min(1040px, calc(100vw - 32px)); max-height: 90vh
 .guide-item strong { display: block; margin-bottom: 4px; color: var(--ink); font-size: 13px; font-weight: 600; }
 .guide-item p { color: var(--muted); font-size: 12px; line-height: 1.5; }
 
-.update-gate { position: fixed; inset: 0; z-index: 1000; width: 100%; min-height: 100vh; margin: 0; padding: 24px; display: grid; place-items: center; text-align: left; background: #1C2028; }
-.update-dialog { width: min(100%, 500px); padding: 32px; color: var(--ink); background: var(--paper); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.35); }
-.update-mark { width: 44px; height: 44px; margin-bottom: 20px; display: grid; place-items: center; color: #FFFFFF; background: var(--accent); border-radius: 10px; }
-.update-mark svg { width: 26px; height: 26px; }
-.update-dialog .section-kicker { margin-bottom: 8px; }
-.update-dialog h1 { margin: 4px 0 10px; font-size: 24px; line-height: 1.2; }
-.update-dialog p { max-width: 440px; margin: 6px 0; color: var(--muted); line-height: 1.6; }
-.update-version { min-height: 28px; padding: 4px 10px; display: inline-flex; align-items: center; color: var(--accent); background: var(--accent-soft); border: 1px solid var(--accent-border); border-radius: 6px; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.update-action { width: 100%; min-height: 44px; margin-top: 20px; }
-
 @container workspace (max-width: 960px) {
   .radar-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .guide-grid { grid-template-columns: 1fr; }

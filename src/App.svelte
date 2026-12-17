@@ -5,17 +5,10 @@
   import { listen } from '@tauri-apps/api/event'
   import { invoke } from '@tauri-apps/api/core'
   import { ask } from '@tauri-apps/plugin-dialog'
-  import { check } from '@tauri-apps/plugin-updater'
-  import { relaunch } from '@tauri-apps/plugin-process'
   import { api, selectExportDestination, selectImportSource, type Candidate } from './lib/desktop'
 
   let serviceReady = false
   let serviceError = ''
-  let updateStatus: 'checking' | 'available' | 'installing' | 'error' | 'ready' = 'checking'
-  let pendingUpdate: Awaited<ReturnType<typeof check>> = null
-  let updateVersion = ''
-  let updateProgress = ''
-  let updateError = ''
   let appVersion = 'Memuat…'
   let sidebarCollapsed = false
   let candidates: Candidate[] = []
@@ -312,55 +305,6 @@
     finally { exitPromptOpen = false }
   }
 
-  async function checkForUpdates() {
-    updateStatus = 'checking'
-    updateError = ''
-    updateProgress = ''
-    pendingUpdate = null
-    updateVersion = ''
-    try {
-      if (import.meta.env.DEV) {
-        updateStatus = 'ready'
-        return
-      }
-      const update = await check({ timeout: 15000 })
-      if (update) {
-        pendingUpdate = update
-        updateVersion = update.version
-        updateStatus = 'available'
-        return
-      }
-      updateStatus = 'ready'
-    } catch (error) {
-      updateError = error instanceof Error ? error.message : 'Pembaruan tidak dapat diperiksa.'
-      updateStatus = 'error'
-    }
-  }
-
-  async function installRequiredUpdate() {
-    if (!pendingUpdate || updateStatus === 'installing') return
-    updateStatus = 'installing'
-    updateError = ''
-    updateProgress = `Mengunduh dan memasang versi ${updateVersion}`
-    let serviceStopped = false
-    try {
-      await pendingUpdate.download(event => {
-        if (event.event === 'Finished') updateProgress = 'Pembaruan siap dipasang'
-      })
-      serviceStopped = true
-      await invoke('prepare_update')
-      await pendingUpdate.install()
-      updateProgress = 'Memulai ulang aplikasi'
-      await relaunch()
-    } catch (error) {
-      if (serviceStopped) {
-        try { await relaunch(); return } catch { /* tampilkan error jika aplikasi gagal dimulai ulang */ }
-      }
-      updateError = error instanceof Error ? error.message : 'Pembaruan tidak dapat dipasang.'
-      updateStatus = 'error'
-    }
-  }
-
   onMount(() => {
     let unlisten: (() => void) | undefined
     let unlistenExit: (() => void) | undefined
@@ -373,8 +317,6 @@
     void listen('app-exit-requested', () => { void requestClose() }).then(stop => { unlistenExit = stop }).catch(error => { serviceError = String(error) })
     void (async () => {
       try {
-        await checkForUpdates()
-        if (updateStatus !== 'ready') return
         const state = await api<{ status: string; storage: typeof storage }>('/session/status')
         serviceReady = state.status === 'ready'
         storage = state.storage
@@ -770,26 +712,6 @@
 <svelte:head><title>Nominatif Analyst</title></svelte:head>
 <svelte:window onpointerdown={closePeriodPickerOutside} onkeydown={handleGlobalKeydown} />
 
-{#if updateStatus !== 'ready'}
-  <main class="update-gate" aria-live="polite">
-    <div class="update-dialog" role="dialog" aria-modal="true" aria-labelledby="update-title" aria-describedby="update-description" tabindex="-1">
-    <div class="update-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M8 5.5h11l5 5V26H8z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M18.5 5.5v5h5M12 16h8M12 20h8M12 24h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></div>
-    <div class="section-kicker">Nominatif Analyst · Pembaruan</div>
-    {#if updateStatus === 'checking'}
-      <h1 id="update-title">Memeriksa pembaruan</h1><p id="update-description">Aplikasi memastikan versi terbaru sebelum dibuka</p>
-    {:else if updateStatus === 'available'}
-      <div class="update-version">Versi {updateVersion} tersedia</div>
-      <h1 id="update-title">Pembaruan wajib</h1>
-      <p id="update-description">Pasang versi terbaru sebelum menggunakan Nominatif Analyst. Aplikasi akan dibuka kembali setelah pembaruan selesai.</p>
-      <button class="primary update-action" onclick={installRequiredUpdate}>Perbarui aplikasi</button>
-    {:else if updateStatus === 'installing'}
-      <h1 id="update-title">Pembaruan wajib sedang dipasang</h1><p id="update-description">{updateProgress || `Mengunduh dan memasang versi ${updateVersion}`}</p>
-    {:else}
-      <h1 id="update-title">{pendingUpdate ? 'Pemasangan pembaruan gagal' : 'Pemeriksaan pembaruan gagal'}</h1><p id="update-description">{updateError}</p><p>Aplikasi tetap terkunci sampai pembaruan selesai atau versi terbaru berhasil dipastikan.</p><button class="primary update-action" onclick={checkForUpdates}>Coba lagi</button>
-    {/if}
-    </div>
-  </main>
-{:else}
 <div class="shell" class:sidebar-collapsed={sidebarCollapsed}>
   <aside id="primary-sidebar" class="rail" aria-label="Navigasi utama" inert={sidebarCollapsed}>
     <div class="rail-inner">
@@ -986,7 +908,6 @@
     <div class="table-wrap"><table><thead><tr><th>Platform / lender</th><th>Pinjaman</th><th>Credit Grade</th><th>Tipe angsuran</th><th class="num">Biaya platform</th><th class="num">Bunga pemberi dana</th><th class="num">Pokok pendanaan</th><th class="num">Tenor</th><th>KOL / DPD</th><th class="num">Outstanding</th><th>Sumber</th></tr></thead><tbody>{#each evidenceItems as item}<tr><td>{item.platform_name}<small>{item.lender_name ?? 'Tidak tersedia'}</small></td><td>{item.loan_id ?? item.contract_no ?? '-'}</td><td>{item.credit_grade ?? '-'}</td><td>{item.installment_type_code ?? '-'}</td><td class="num">{item.platform_fee_amount == null ? '-' : `Rp ${Number(item.platform_fee_amount).toLocaleString('id-ID')}`}</td><td class="num">{item.lender_interest_amount == null ? '-' : `Rp ${Number(item.lender_interest_amount).toLocaleString('id-ID')}`}</td><td class="num">{item.principal_amount == null ? '-' : `Rp ${Number(item.principal_amount).toLocaleString('id-ID')}`}</td><td class="num">{item.tenor_value ?? '-'}</td><td>{item.quality_code ?? '-'} / {item.days_past_due ?? '-'}</td><td class="num">{item.outstanding_amount == null ? 'N/A' : `Rp ${Number(item.outstanding_amount).toLocaleString('id-ID')}`}</td><td>{item.source_file}<small>Baris {item.source_row_no}</small></td></tr>{/each}</tbody></table></div>
     <div class="pagination"><span>{evidenceTotal.toLocaleString('id-ID')} pinjaman</span><div><button class="secondary" disabled={evidenceOffset === 0} onclick={() => evidenceBorrower && showEvidence(evidenceBorrower, Math.max(0, evidenceOffset - 50))}>Sebelumnya</button><button class="secondary" disabled={evidenceOffset + 50 >= evidenceTotal} onclick={() => evidenceBorrower && showEvidence(evidenceBorrower, evidenceOffset + 50)}>Berikutnya</button></div></div><div class="confirm-actions"><button class="secondary" onclick={() => evidenceBorrower = null}>Tutup</button></div>
   </dialog>
-{/if}
 
 {#if lenderEvidence}
   <dialog use:modalDialog class="confirm-modal evidence-modal" aria-labelledby="lender-evidence-title" oncancel={(e) => { e.preventDefault(); lenderEvidenceRequest += 1; lenderEvidence = null; lenderEvidenceLoading = false }}>

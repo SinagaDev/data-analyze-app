@@ -62,16 +62,6 @@ fn confirm_exit(
     Ok(())
 }
 
-#[tauri::command]
-fn prepare_update(state: State<'_, Mutex<ServiceState>>) -> Result<(), String> {
-    let mut state = state
-        .lock()
-        .map_err(|_| "Status layanan tidak tersedia".to_string())?;
-    state.allow_exit = true;
-    shutdown_and_purge_data(&mut state)?;
-    Ok(())
-}
-
 fn clear_previous_session_data(data_dir: &Path) -> std::io::Result<()> {
     for name in ["session", "staging"] {
         let path = data_dir.join(name);
@@ -209,19 +199,13 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init())
         .manage(Mutex::new(ServiceState::default()))
         .on_menu_event(|app, event| {
             if event.id().as_ref() == "safe-quit" {
                 let _ = app.emit("app-exit-requested", ());
             }
         })
-        .invoke_handler(tauri::generate_handler![
-            local_service,
-            confirm_exit,
-            prepare_update
-        ])
+        .invoke_handler(tauri::generate_handler![local_service, confirm_exit])
         .setup(|app| {
             #[cfg(target_os = "macos")]
             {
