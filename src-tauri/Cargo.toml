@@ -1,6 +1,6 @@
 [package]
 name = "nominatif-analyst-desktop"
-version = "1.0.2"
+version = "1.0.4"
 description = "Nominatif Analyst Desktop"
 authors = ["Nominatif Analyst"]
 edition = "2021"
