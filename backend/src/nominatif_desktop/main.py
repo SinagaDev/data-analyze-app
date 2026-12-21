@@ -1429,6 +1429,11 @@ def _grade_me_summary_db(db, reporting_period: date, platform_name: str) -> dict
             FROM current_loans
             WHERE reporting_period=? AND platform_name=?
               AND regexp_matches(upper(trim(coalesce(credit_grade, ''))), '^[A-E]')
+        ), weighted AS (
+            SELECT *, CASE WHEN platform_fee_amount IS NOT NULL AND lender_interest_amount IS NOT NULL
+                             AND principal_amount > 0 AND tenor_days > 0
+                           THEN principal_amount * tenor_days END AS me_weight
+            FROM parsed
         )
         SELECT grade,
             coalesce(sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0), 0),
@@ -1439,13 +1444,9 @@ def _grade_me_summary_db(db, reporting_period: date, platform_name: str) -> dict
             coalesce(sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0 AND quality_code = 5), 0),
             coalesce(sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0 AND days_past_due > 90), 0),
             coalesce(sum(outstanding_amount) FILTER (WHERE outstanding_amount >= 0 AND quality_code IN (3,4,5)), 0),
-            coalesce(sum(CASE WHEN platform_fee_amount IS NOT NULL AND lender_interest_amount IS NOT NULL
-                               AND principal_amount > 0 AND tenor_days IS NOT NULL AND tenor_days > 0
-                              THEN ((CAST(platform_fee_amount AS DOUBLE) + CAST(lender_interest_amount AS DOUBLE))
-                                    / (CAST(principal_amount AS DOUBLE) * tenor_days) * 100.0) END), 0.0),
-            count(CASE WHEN platform_fee_amount IS NOT NULL AND lender_interest_amount IS NOT NULL
-                         AND principal_amount > 0 AND tenor_days IS NOT NULL AND tenor_days > 0 THEN 1 END)
-        FROM parsed GROUP BY grade""", [reporting_period, platform_name]).fetchall()
+            sum(platform_fee_amount + lender_interest_amount) FILTER (WHERE me_weight IS NOT NULL),
+            sum(me_weight), count(me_weight)
+        FROM weighted GROUP BY grade""", [reporting_period, platform_name]).fetchall()
     by_grade = {row[0]: row for row in rows}
     result = []
     for letter in "ABCDE":
@@ -1457,12 +1458,12 @@ def _grade_me_summary_db(db, reporting_period: date, platform_name: str) -> dict
                 "twp90_amount": 0.0, "twp90_percent": None, "npf_amount": 0.0, "npf_percent": None,
             })
             continue
-        _, total, k1, k2, k3, k4, k5, twp90, npf, me_total, me_count = row
+        _, total, k1, k2, k3, k4, k5, twp90, npf, me_cost, me_weight, me_count = row
         kol_amounts = {1: k1, 2: k2, 3: k3, 4: k4, 5: k5}
         valid_kol = k1 + k2 + k3 + k4 + k5
         result.append({
             "grade": letter,
-            "average_me_percent": float(me_total / me_count) if me_count else None,
+            "average_me_percent": float(me_cost) / me_weight * 100 if me_weight else None,
             "me_contract_count": int(me_count),
             "total_outstanding": float(total),
             "kol_shares": {
@@ -1475,12 +1476,12 @@ def _grade_me_summary_db(db, reporting_period: date, platform_name: str) -> dict
             "npf_percent": float(npf * 100 / valid_kol) if valid_kol else None,
         })
     return {"reporting_period": reporting_period.isoformat(), "platform_name": platform_name, "items": result,
-            "me_formula": "(Biaya Platform + Bunga Pemberi Dana) / (Pokok Pendanaan × Tenor Hari) × 100%"}
+            "me_formula": "(Σ Biaya Platform + Σ Bunga Pemberi Dana) / Σ(Pokok Pendanaan × Tenor Hari) × 100%"}
 
 
 @app.get("/api/v1/dashboard/grade-me")
 def grade_me_summary(reporting_period: date, platform_name: str):
-    """Per-platform grade table. ME follows the supplied formula as written."""
+    """Per-platform grade table with daily portfolio ME."""
     if reporting_period.day != 1:
         raise HTTPException(400, "Periode harus dimulai pada tanggal pertama bulan.")
     key = (str(DB_PATH), "grade_me", reporting_period, platform_name)
@@ -1962,7 +1963,7 @@ def export_dashboard(payload: ExportRequest):
                         cell.number_format = '#,##0;[Red](#,##0);-'
                     elif heading == "Nilai" and values[0] in ("TWP 90", "NPF Gross"):
                         cell.number_format = '0.00"%"'
-                    elif "rata-rata me" in lower_h:
+                    elif lower_h == "me portofolio (%/hari)":
                         cell.number_format = '0.0000"%"'
                     elif "persen" in lower_h or "rasio" in lower_h or "porsi" in lower_h or "(%)" in lower_h or lower_h.startswith("kol "):
                         cell.number_format = '0.00"%"'
@@ -2039,12 +2040,13 @@ def export_dashboard(payload: ExportRequest):
             if grade_platform:
                 grade_me = _grade_me_summary_db(db, payload.reporting_period, grade_platform)
                 dashboard_section(f"Grade, Manfaat Ekonomi, dan Kualitas Pendanaan · {grade_platform}")
-                grade_headers = ["Grade", "Rata-rata ME (%/hari)", "Total OS (Rp)", "KOL 1 (%)", "KOL 2 (%)", "KOL 3 (%)", "KOL 4 (%)", "KOL 5 (%)", "TWP 90 (Rp)", "Rasio TWP 90 (%)", "NPF (Rp)", "Rasio NPF (%)"]
+                grade_headers = ["Grade", "ME Portofolio (%/hari)", "Total OS (Rp)", "KOL 1 (%)", "KOL 2 (%)", "KOL 3 (%)", "KOL 4 (%)", "KOL 5 (%)", "TWP 90 (Rp)", "Rasio TWP 90 (%)", "NPF (Rp)", "Rasio NPF (%)"]
                 grade_entry = dashboard_table(grade_headers)
                 filter_entries.append(grade_entry)
                 for item in grade_me["items"]:
+                    me_percent = item["average_me_percent"]
                     append_dashboard(grade_entry, [
-                        item["grade"], item["average_me_percent"], item["total_outstanding"],
+                        item["grade"], me_percent if me_percent is not None else "N/A", item["total_outstanding"],
                         item["kol_shares"]["1"], item["kol_shares"]["2"], item["kol_shares"]["3"],
                         item["kol_shares"]["4"], item["kol_shares"]["5"],
                         item["twp90_amount"], item["twp90_percent"], item["npf_amount"], item["npf_percent"],

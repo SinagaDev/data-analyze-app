@@ -817,14 +817,14 @@
       </section>
 
       <section class="analysis-section dashboard-card radar-matrix" aria-label="Grade, Manfaat Ekonomi, dan Kualitas Pendanaan">
-        <div class="dashboard-card-heading"><div><h3>Grade, Manfaat Ekonomi, dan Kualitas Pendanaan</h3><p>KPI dan rincian Grade ditampilkan per platform sesuai pilihan dropdown. ME dihitung sebagai rata-rata harian.</p></div>
+        <div class="dashboard-card-heading"><div><h3>Grade, Manfaat Ekonomi, dan Kualitas Pendanaan</h3><p>ME portofolio dihitung per grade dengan bobot pokok pendanaan × tenor hari.</p></div>
           <label class="matrix-platform-picker">Platform
             <select class="meta-input" value={dashboardMatrixPlatforms[0] ?? ''} onchange={(event) => { const value = event.currentTarget.value; dashboardMatrixPlatforms = value ? [value] : []; void refreshGradeMe(dashboardRequest, dashboardMonth, value) }}>
               {#each (dashboard?.platforms ?? []).filter(platform => platform.loan_rows > 0) as platform}<option value={platform.platform_name}>{platform.platform_name}</option>{/each}
             </select>
           </label>
         </div>
-        <div class="table-wrap matrix-scroll"><table class="head-to-head-table"><thead><tr><th>Grade</th><th class="num">Rata-rata ME (%/hari)</th><th class="num">Total OS</th><th class="num">KOL 1</th><th class="num">KOL 2</th><th class="num">KOL 3</th><th class="num">KOL 4</th><th class="num">KOL 5</th></tr></thead><tbody>
+        <div class="table-wrap matrix-scroll"><table class="head-to-head-table"><thead><tr><th>Grade</th><th class="num">ME Portofolio (%/hari)</th><th class="num">Total OS</th><th class="num">KOL 1</th><th class="num">KOL 2</th><th class="num">KOL 3</th><th class="num">KOL 4</th><th class="num">KOL 5</th></tr></thead><tbody>
           {#each gradeMeItems as item (item.grade)}<tr><th>{item.grade}</th><td class="num">{item.average_me_percent === null ? 'N/A' : `${item.average_me_percent.toFixed(4)}%`}</td><td class="num">{money(item.total_outstanding)}</td>{#each ['1','2','3','4','5'] as kol}<td class="num">{item.kol_shares[kol] === null ? 'N/A' : `${item.kol_shares[kol]?.toFixed(2)}%`}</td>{/each}</tr>{/each}
         </tbody></table></div>
         <div class="table-wrap matrix-scroll"><table class="head-to-head-table compact-matrix"><thead><tr><th>Grade</th><th class="num">TWP 90</th><th class="num">Rasio TWP 90</th><th class="num">NPF</th><th class="num">Rasio NPF</th></tr></thead><tbody>

@@ -639,6 +639,69 @@ class DesktopCoreTests(unittest.TestCase):
         finally:
             target.unlink(missing_ok=True)
 
+    def test_weighted_grade_me_matches_dashboard_export(self):
+        from fastapi.testclient import TestClient
+
+        path = self.root / 'portfolio.csv'
+        with path.open('w', newline='', encoding='utf-8') as handle:
+            writer = csv.writer(handle)
+            writer.writerow([
+                'Nama Pemberi Dana', 'Nomor Identitas Penerima Dana',
+                'Nominal Sisa Pendanaan Berjalan', 'Kode Kualitas Pendanaan',
+                'Hari Keterlambatan', 'Credit Grade', 'Nominal Biaya Platform',
+                'Nominal Bunga Yang Diterima Pemberi Dana', 'Pokok Pendanaan', 'Tenor',
+            ])
+            for grade, fee, interest, principal, tenor in [
+                ('A+', '50', '50', '1000', '10'),
+                ('A-', '100', '200', '5000', '20,0'),
+                ('A', '', '9000', '10000', '30'),
+                ('A', '9000', '9000', '10000', '0'),
+                ('A', '9000', '9000', '0', '30'),
+                ('B', '0', '0', '1000', '10'),
+                ('C', '50', '50', '1000', 'invalid'),
+            ]:
+                writer.writerow(['Lender', '1234560101900001', '1000', '1', '0',
+                                 grade, fee, interest, principal, tenor])
+        self.assertEqual(self.commit(path)['committed'], 1)
+
+        with tempfile.TemporaryDirectory() as export_dir, patch.object(main, 'TOKEN', 'test-token'):
+            destination = Path(export_dir) / 'dashboard.xlsx'
+            with TestClient(main.app, base_url='http://127.0.0.1', headers={'X-Session-Token': 'test-token'}) as client:
+                response = client.get('/api/v1/dashboard/grade-me', params={
+                    'reporting_period': '2026-10-01', 'platform_name': 'Platform A',
+                })
+                self.assertEqual(response.status_code, 200, response.text)
+                grades = {item['grade']: item for item in response.json()['items']}
+                self.assertAlmostEqual(grades['A']['average_me_percent'], 0.3636363636)
+                self.assertEqual(grades['A']['me_contract_count'], 2)
+                self.assertEqual(grades['A']['total_outstanding'], 5000)
+                self.assertEqual(grades['B']['average_me_percent'], 0.0)
+                self.assertEqual(grades['B']['me_contract_count'], 1)
+                self.assertIsNone(grades['C']['average_me_percent'])
+                self.assertEqual(grades['C']['me_contract_count'], 0)
+
+                export = client.post('/api/v1/exports/dashboard', json={
+                    'path': str(destination), 'reporting_period': '2026-10-01',
+                    'matrix_platforms': ['Platform A'],
+                })
+                self.assertEqual(export.status_code, 200, export.text)
+
+            workbook = load_workbook(destination, data_only=True)
+            try:
+                sheet = workbook['Dashboard']
+                header = next(cell for cell in sheet['B'] if cell.value == 'ME Portofolio (%/hari)')
+                for number, grade in enumerate('ABCDE', start=header.row + 1):
+                    self.assertEqual(sheet.cell(number, 1).value, grade)
+                    cell = sheet.cell(number, 2)
+                    expected = grades[grade]['average_me_percent']
+                    if expected is None:
+                        self.assertEqual(cell.value, 'N/A')
+                    else:
+                        self.assertAlmostEqual(cell.value, expected)
+                        self.assertEqual(cell.number_format, '0.0000"%"')
+            finally:
+                workbook.close()
+
     def test_extended_loan_fields_and_grade_me_summary(self):
         path = self.root / 'extended.csv'
         with path.open('w', newline='', encoding='utf-8') as handle:
